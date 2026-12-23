@@ -64,6 +64,8 @@ final class Progressive {
     private static final int MAX_CONSECUTIVE_FAILURES = 4;
     private static final int MAX_CONSECUTIVE_FALLBACKS = 8;
     private static final long RELOAD_MIN_INTERVAL_MS = 1000L;
+    /** Reload once the subtitles already loaded by mpv run out within this window. */
+    private static final long RELOAD_LEAD_MS = 6000L;
 
     private static volatile Session sCur;
 
@@ -95,6 +97,7 @@ final class Progressive {
         String text;  // original text (may contain newlines)
         String trans; // translated text, null while pending
         boolean failed;
+        boolean visible; // trans was present when mpv last loaded/reloaded the track
     }
 
     static final class Session {
@@ -924,7 +927,47 @@ final class Progressive {
             log("progressive write failed: " + t);
             return;
         }
-        if (s.resumed) reload(s, force);
+        if (!s.resumed) {
+            // The app is handed this exact file as the subtitle track, so the
+            // entries in it are what mpv will display.
+            markVisible(s);
+            return;
+        }
+        if (force || shouldReloadNow(s)) {
+            reload(s, force);
+        }
+    }
+
+    private static void markVisible(Session s) {
+        for (int i = 0; i < s.entries.size(); i++) {
+            Entry e = s.entries.get(i);
+            if (e.trans != null) e.visible = true;
+        }
+    }
+
+    /**
+     * Cache completed lines and reload mpv only when the subtitles it already
+     * has loaded are about to run out (or already left a gap) at the playback
+     * position. Reloading after every batch tears down and redraws the
+     * on-screen subtitle, which shows up as continuous flicker.
+     *
+     * Looks for the earliest translated line mpv does not have yet: once the
+     * playhead is within RELOAD_LEAD_MS of that line's start, one reload
+     * publishes every cached line at once.
+     */
+    private static boolean shouldReloadNow(Session s) {
+        long cur = currentTimeMs();
+        if (cur < 0) return true;
+        List<Entry> es = s.entries;
+        for (int i = 0; i < es.size(); i++) {
+            Entry e = es.get(i);
+            if (e.end < cur) continue;
+            if (e.trans != null && !e.visible) {
+                long at = e.start < cur ? cur : e.start;
+                return at - cur <= RELOAD_LEAD_MS;
+            }
+        }
+        return false;
     }
 
     // =====================================================================
@@ -962,6 +1005,7 @@ final class Progressive {
         s.lastReload = now;
         if (s.sid >= 0) {
             Module.mpvCmd("sub-reload", String.valueOf(s.sid));
+            markVisible(s);
             log("progressive reload sid=" + s.sid + " done=" + s.done + "/" + s.total);
         } else {
             log("progressive reload skipped: sid not found yet (done=" + s.done + "/" + s.total + ")");
