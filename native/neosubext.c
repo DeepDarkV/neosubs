@@ -2036,6 +2036,147 @@ static int mp4_build_samples(Mp4Track *t, Mp4Sample **out_samples)
     return si;
 }
 
+typedef struct {
+    int start, end;         /* inclusive character (UTF-16 unit) range */
+    unsigned char flags;    /* 1 bold, 2 italic, 4 underline */
+    unsigned char r, g, b, a;
+} Tx3gStyle;
+
+typedef struct {
+    char *p;
+    size_t n, cap;
+} Tx3gSink;
+
+static int tx3g_put(Tx3gSink *s, const char *t, size_t len) {
+    if (s->n + len + 1 > s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 256;
+        while (nc < s->n + len + 1) nc *= 2;
+        char *np = (char *)realloc(s->p, nc);
+        if (!np) return 0;
+        s->p = np;
+        s->cap = nc;
+    }
+    memcpy(s->p + s->n, t, len);
+    s->n += len;
+    s->p[s->n] = 0;
+    return 1;
+}
+
+static int tx3g_puts(Tx3gSink *s, const char *t) {
+    return tx3g_put(s, t, strlen(t));
+}
+
+static int tx3g_fmt_color(Tx3gSink *s, const Tx3gStyle *st) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "<font color=\"#%02x%02x%02x\">", st->r, st->g, st->b);
+    return tx3g_puts(s, buf);
+}
+
+/* True when the style differs from the default (upright white). */
+static int tx3g_style_visible(const Tx3gStyle *st) {
+    return (st->flags & 7) != 0 || !(st->r == 255 && st->g == 255 && st->b == 255);
+}
+
+static int tx3g_same_style(const Tx3gStyle *a, const Tx3gStyle *b) {
+    return (a->flags & 7) == (b->flags & 7)
+            && a->r == b->r && a->g == b->g && a->b == b->b;
+}
+
+static void tx3g_close(Tx3gSink *s, const Tx3gStyle *st) {
+    if (!tx3g_style_visible(st)) return;
+    if (st->flags & 4) tx3g_puts(s, "</u>");
+    if (st->flags & 2) tx3g_puts(s, "</i>");
+    if (st->flags & 1) tx3g_puts(s, "</b>");
+    if (!(st->r == 255 && st->g == 255 && st->b == 255)) tx3g_puts(s, "</font>");
+}
+
+static void tx3g_open(Tx3gSink *s, const Tx3gStyle *st) {
+    if (!tx3g_style_visible(st)) return;
+    if (!(st->r == 255 && st->g == 255 && st->b == 255)) tx3g_fmt_color(s, st);
+    if (st->flags & 1) tx3g_puts(s, "<b>");
+    if (st->flags & 2) tx3g_puts(s, "<i>");
+    if (st->flags & 4) tx3g_puts(s, "<u>");
+}
+
+/*
+ * MP4 mov_text (tx3g) samples carry per-run style boxes ("styl") after the
+ * text: face-style flags (bold/italic/underline) and colour. Turn them into
+ * HTML-style tags so the italic/styled runs survive extraction into SRT.
+ * Returns a newly allocated styled copy of txt, or NULL when nothing to do.
+ */
+static char *tx3g_apply_styles(const char *txt, int tl, const uint8_t *rest, int rlen) {
+    Tx3gStyle styles[64];
+    int ns = 0;
+    int p = 0;
+    while (p + 8 <= rlen) {
+        uint32_t bs = ((uint32_t)rest[p] << 24) | ((uint32_t)rest[p + 1] << 16)
+                | ((uint32_t)rest[p + 2] << 8) | (uint32_t)rest[p + 3];
+        if (bs < 8 || p + (int)bs > rlen) break;
+        if (memcmp(rest + p + 4, "styl", 4) == 0 && bs >= 10) {
+            const uint8_t *q = rest + p + 8;
+            int cnt = ((int)q[0] << 8) | q[1];
+            q += 2;
+            for (int i = 0; i < cnt && ns < 64; i++) {
+                if ((int)(q - rest) + 12 > p + (int)bs) break;
+                Tx3gStyle st;
+                st.start = ((int)q[0] << 8) | q[1];
+                st.end   = ((int)q[2] << 8) | q[3];
+                /* font id (2) + flags (1) + font size (1) */
+                st.flags = q[6];
+                st.r = q[8]; st.g = q[9]; st.b = q[10]; st.a = q[11];
+                if (st.end >= st.start) styles[ns++] = st;
+                q += 12;
+            }
+        }
+        p += (int)bs;
+    }
+    if (ns == 0) return NULL;
+    int anyVisible = 0;
+    for (int i = 0; i < ns; i++) if (tx3g_style_visible(&styles[i])) anyVisible = 1;
+    if (!anyVisible) return NULL;
+
+    Tx3gSink out;
+    memset(&out, 0, sizeof(out));
+    int cur = -1;          /* currently open style index, -1 = none */
+    Tx3gStyle none;
+    memset(&none, 0, sizeof(none));
+    none.r = none.g = none.b = 255;
+    int u16 = 0;           /* UTF-16 code unit index of the codepoint being emitted */
+    int bi = 0;
+    while (bi < tl) {
+        unsigned char c = (unsigned char)txt[bi];
+        int clen = 1;
+        if ((c & 0xE0) == 0xC0) clen = 2;
+        else if ((c & 0xF0) == 0xE0) clen = 3;
+        else if ((c & 0xF8) == 0xF0) clen = 4;
+        if (bi + clen > tl) clen = 1;
+        int units = clen == 4 ? 2 : 1;
+        int found = -1;
+        for (int i = 0; i < ns; i++) {
+            if (u16 >= styles[i].start && u16 <= styles[i].end) { found = i; break; }
+        }
+        Tx3gStyle want = found >= 0 ? styles[found] : none;
+        Tx3gStyle prev = cur >= 0 ? styles[cur] : none;
+        if (found != cur && !tx3g_same_style(&want, &prev)) {
+            tx3g_close(&out, &prev);
+            tx3g_open(&out, &want);
+        }
+        cur = found;
+        if (!tx3g_put(&out, txt + bi, (size_t)clen)) { free(out.p); return NULL; }
+        u16 += units;
+        bi += clen;
+    }
+    Tx3gStyle prev = cur >= 0 ? styles[cur] : none;
+    tx3g_close(&out, &prev);
+    if (!out.p) return NULL;
+
+    /* Re-apply the generic clean-up (escapes, UTF-8 sanitize, trim) around the
+     * tagged text; HTML-style tags are left intact by clean_text. */
+    char *clean = clean_text(out.p);
+    free(out.p);
+    return clean;
+}
+
 static char *parse_tx3g_sample(const uint8_t *p, int len)
 {
     if (!p || len < 2) return NULL;
@@ -2047,7 +2188,9 @@ static char *parse_tx3g_sample(const uint8_t *p, int len)
     if (!raw) return NULL;
     memcpy(raw, p + 2, (size_t)tl);
     raw[tl] = 0;
-    char *clean = clean_text(raw);
+    char *clean = NULL;
+    if (len > 2 + tl) clean = tx3g_apply_styles(raw, tl, p + 2 + tl, len - 2 - tl);
+    if (!clean) clean = clean_text(raw);
     free(raw);
     return clean;
 }

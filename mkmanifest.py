@@ -143,8 +143,8 @@ def main(out):
     a.ns_start(PREFIX, ANDROID_NS)
     a.start("manifest", [
         (None, "package", "s", pkg),
-        (ANDROID_NS, "versionCode", "i", 10006),
-        (ANDROID_NS, "versionName", "s", "1.00.06"),
+        (ANDROID_NS, "versionCode", "i", 10007),
+        (ANDROID_NS, "versionName", "s", "1.00.07"),
     ])
     a.start("uses-sdk", [
         (ANDROID_NS, "minSdkVersion", "i", 29),
