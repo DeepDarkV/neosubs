@@ -6,8 +6,12 @@
 
 ## 功能
 
-1. **内嵌文本字幕提取**
-   播放器原生只支持对外挂字幕做整文件翻译。模块在点击「翻译当前字幕」时，用播放器自带的 `libffmpeg.so` 把内嵌文本字幕（Matroska SRT/ASS、MP4 mov_text 等）提取为临时 SRT；Matroska 走 Cues 索引 + HTTP Range 仅拉取字幕块，WebDAV 上也能几秒完成。
+1. **内嵌文本字幕提取（网络视频只读索引与字幕块，不读整部视频）**
+   播放器原生只支持对外挂字幕做整文件翻译。模块在点击「翻译当前字幕」时，用播放器自带的 `libffmpeg.so` 把内嵌文本字幕（Matroska SRT/ASS、MP4 mov_text 等）提取为临时 SRT：
+   - **Matroska**：Cues 索引 + HTTP Range，仅读取文件头 64KB、Tracks、Cues 与每条字幕 4KB 字幕块；
+   - **MP4/MOV（非分片）**：仅读取文件头、`moov` sample table 与 `mov_text (tx3g)` 字幕样本（多段 Range 合并去重、12 并发），几 MB 流量即可提取 20GB 影片的字幕；
+   - **禁止整文件读取**：网络 URL 绝不回退到顺序下载整部视频。遇到无法仅靠索引提取的情况（服务器不支持 Range、MKV 缺 Cues、fragmented MP4、无 moov、无文本字幕轨、不支持的容器等）时直接中止，并由 toast 与日志给出错误码和具体原因；
+   - 本地文件仍使用 FFmpeg 本地解复用。
 
 2. **渐进翻译：当前时间优先**
    解析 SRT 后取 mpv 的 `time-pos`，先翻译当前时间附近的一小批（默认 12 条）并立即交还播放器 `sub-add` 显示；随后后台继续翻译其余条目，边写文件边用 mpv `sub-reload` 刷新屏幕上的同一条字幕轨，直到拼出完整 SRT。
@@ -92,6 +96,7 @@ sh build.sh
 
 - 仅适配 NeoPlayer 1.8.6-playstore（versionCode 1101）；其他版本 hook 点可能变化，届时需在 `Compat.java` 增加对应版本的映射。
 - 图片字幕（PGS/VobSub）不支持文本翻译。
+- 网络视频仅支持 Matroska (Cues) 与非分片 MP4/MOV (mov_text)；fragmented MP4、无 Cues 的 MKV、服务器不支持 HTTP Range 时会给出原因并拒绝提取，不会整文件下载。
 - 字幕写回仅支持 WebDAV 与本地文件路径；SMB / FTP / `content://` 会给出提示而不写回。
 - 网络视频 URL 若为 302 等临时链接，写回依赖应用解析出的真实 WebDAV 数据源。
 

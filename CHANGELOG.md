@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.00.02 — 2026-12-23
+
+- 新增 **MP4/MOV (non-fragmented) 快速路径**：只通过 HTTP Range 读取文件头、`moov` 索引盒与 `mov_text (tx3g)` 字幕样本（多段 Range 合并去重、12 并发），不再顺序读取整部视频。
+- **网络视频禁止整文件读取**：旧的 libavformat 全量解复用回退只保留给本地文件；网络 URL 遇到无法走 Range 索引的情况时直接返回明确错误码与原因（不支持 Range、MKV 缺 Cues、无文本字幕轨、fragmented MP4、缺 moov、不支持的容器、样本拉取失败等），并通过 toast / 日志告知。
+- 新增 `NativeExtract.lastStatus()` 返回本次提取的状态或拒绝原因（含轨道、字幕条数、读取量 / 缺失数）。
+- 修复 IPv6 字面量 URL 的 TLS/TCP 连接地址拼接。
+- 连接建立（TLS 握手）串行化，避免并发 avio_open2 触发 libffmpeg 内存错误。
+- 探测脚本 `test/norange.py`（模拟无 Range 服务器）等测试辅助不在仓库。
+
 ## 1.00.01 — 2026-12-23
 
 首个公开版本，适配 NeoPlayer 1.8.6-playstore（versionCode 1101）。

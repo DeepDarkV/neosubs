@@ -143,8 +143,8 @@ def main(out):
     a.ns_start(PREFIX, ANDROID_NS)
     a.start("manifest", [
         (None, "package", "s", pkg),
-        (ANDROID_NS, "versionCode", "i", 10001),
-        (ANDROID_NS, "versionName", "s", "1.00.01"),
+        (ANDROID_NS, "versionCode", "i", 10002),
+        (ANDROID_NS, "versionName", "s", "1.00.02"),
     ])
     a.start("uses-sdk", [
         (ANDROID_NS, "minSdkVersion", "i", 29),
@@ -177,4 +177,4 @@ def main(out):
     print("wrote", out, len(data), "bytes")
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "AndroidManifest.xml")
+    main(sys.argv[1] if len(sys.argv) > 1 else "/workspace/ns/AndroidManifest.xml")

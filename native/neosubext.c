@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <dlfcn.h>
@@ -87,6 +88,32 @@ static __typeof__(&avio_read_partial)          p_avio_read_partial;
 
 static int g_net_inited = 0;
 static int g_bind_state = 0; // 0 = not tried, 1 = ok, <0 = failed
+
+/* Result codes for the network (HTTP Range only) extraction paths.
+ * The old "fall back to libavformat sequential demux" behaviour is FORBIDDEN
+ * for network URLs: it downloads the whole video.  Every refusal/failure now
+ * carries a specific code plus a human readable detail in g_detail. */
+#define R_CONNECT_FAILED        -10
+#define R_NO_RANGE              -11
+#define R_PARSE_FAILED          -12
+#define R_NO_CUES               -13
+#define R_NO_TEXT_TRACK         -14
+#define R_FRAGMENTED_MP4        -15
+#define R_NO_MOOV               -16
+#define R_UNSUPPORTED_CONTAINER -17
+#define R_FETCH_FAILED          -18
+/* Internal markers returned by container probes */
+#define R_NOT_MKV               -101
+#define R_NOT_MP4               -102
+
+static char g_detail[512];
+static void set_detail(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_detail, sizeof(g_detail), fmt, ap);
+    va_end(ap);
+}
 
 static int write_all(int fd, const char *buf, int len) {
     int off = 0;
@@ -221,15 +248,27 @@ static void th_free(TlsHttp *h) {
     memset(h, 0, sizeof(*h));
 }
 
+/* FFmpeg's avio_open2()/TLS handshake is not safe to run concurrently from
+ * many threads in a plain app_process / LSPosed context (observed Scudo
+ * double-free inside libffmpeg when 12 workers connect at once), so all
+ * connection establishment is serialized through this mutex.  Data reads
+ * after the handshake still run in parallel on separate connections. */
+static pthread_mutex_t g_conn_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static int th_connect(TlsHttp *h) {
     th_close(h);
     char uri[512];
-    snprintf(uri, sizeof(uri), "%s://%s:%d", h->tls ? "tls" : "tcp", h->host, h->port);
+    if (strchr(h->host, ':'))
+        snprintf(uri, sizeof(uri), "%s://[%s]:%d", h->tls ? "tls" : "tcp", h->host, h->port);
+    else
+        snprintf(uri, sizeof(uri), "%s://%s:%d", h->tls ? "tls" : "tcp", h->host, h->port);
+    pthread_mutex_lock(&g_conn_mu);
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "rw_timeout", "15000000", 0);
     if (h->tls) av_dict_set(&opts, "verify", "0", 0);
     int ret = avio_open2(&h->pb, uri, AVIO_FLAG_READ | AVIO_FLAG_WRITE, NULL, &opts);
     av_dict_free(&opts);
+    pthread_mutex_unlock(&g_conn_mu);
     if (ret < 0) { h->pb = NULL; }
     return ret;
 }
@@ -1073,16 +1112,19 @@ static void *mkv_worker(void *argp) {
     return NULL;
 }
 
-// Try the fast Matroska/Cues path.
-// Returns cues written (>0), or -8 when this path is not applicable (fallback).
+// Fast Matroska/Cues path.  ONLY uses HTTP Range requests: header (64KB),
+// Tracks (<=4MB), Cues (<=64MB) and 4KB per subtitle block.  Never reads the
+// video payload.  Returns cues written (>0) or a specific R_* error code with
+// g_detail explaining the reason (no whole-file fallback).
 static int mkv_cues_extract(const char *path, const char *headers,
                             const char *want_lang, const char *want_title, const char *want_codec,
                             const char *out, int *out_track_num, int *out_codec_is_ass) {
     TlsHttp th;
     if (th_open(&th, path, headers) != 0) {
-        return -8;
+        set_detail("无法连接视频服务器（TLS/TCP 连接失败）");
+        return R_CONNECT_FAILED;
     }
-    int result = -8;
+    int result = R_PARSE_FAILED;
     int fd = -1;
     MkvCue *cues = NULL;
     uint8_t *seg = NULL;
@@ -1094,17 +1136,30 @@ static int mkv_cues_extract(const char *path, const char *headers,
     seg = (uint8_t *)malloc(first_len + 1);
     if (!seg) { result = -1; goto done; }
     int got = th_read_at(&th, 0, seg, first_len);
+    if (th.total <= 0) {
+        set_detail("服务器不支持 HTTP Range（未返回总大小），已拒绝整文件读取");
+        result = R_NO_RANGE;
+        goto done;
+    }
     if (got < 64) {
         __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv header read failed got=%d", got);
+        set_detail("读取文件头失败（got=%d）", got);
         goto done;
     }
     seg[got] = 0;
     int p = 0;
     uint32_t id; int64_t sz; int hl;
-    if (ebml_header(seg, got, p, &id, &sz, &hl) != 0 || id != 0x1A45DFA3) goto done;
+    if (ebml_header(seg, got, p, &id, &sz, &hl) != 0 || id != 0x1A45DFA3) {
+        set_detail("不是 Matroska (EBML) 文件");
+        result = R_NOT_MKV;
+        goto done;
+    }
     p += hl + (int)sz;
-    if (p >= got) goto done;
-    if (ebml_header(seg, got, p, &id, &sz, &hl) != 0 || id != 0x18538067) goto done;
+    if (p >= got) { set_detail("MKV 文件头不完整，无法解析 Segment"); goto done; }
+    if (ebml_header(seg, got, p, &id, &sz, &hl) != 0 || id != 0x18538067) {
+        set_detail("MKV 缺少 Segment 头，无法解析");
+        goto done;
+    }
     seg_start = p + hl;
     __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv segment at %lld total=%lld",
             (long long)seg_start, (long long)th.total);
@@ -1164,7 +1219,14 @@ static int mkv_cues_extract(const char *path, const char *headers,
         if (esz < 0) break;
         a = v + (int)esz;
     }
-    if (tracks_pos < 0 || cues_pos < 0) goto done;
+    if (tracks_pos < 0 || cues_pos < 0) {
+        if (tracks_pos < 0)
+            set_detail("MKV 中未找到 Tracks 段（文件头 64KB 内无 SeekHead/Tracks）");
+        else
+            set_detail("MKV 缺少 Cues 索引（SeekHead 未索引 Cues 或文件无 Cues），无法定位字幕数据块，已拒绝整文件读取");
+        result = cues_pos < 0 ? R_NO_CUES : R_PARSE_FAILED;
+        goto done;
+    }
     __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
             "[native] mkv tracks_pos=%lld cues_pos=%lld ts_scale=%lld",
             (long long)tracks_pos, (long long)cues_pos, (long long)ts_scale);
@@ -1175,14 +1237,21 @@ static int mkv_cues_extract(const char *path, const char *headers,
     {
         uint8_t hdr[32];
         int hgot = th_read_at(&th, seg_start + tracks_pos, hdr, sizeof(hdr));
-        if (hgot < 8) goto done;
+        if (hgot < 8) { set_detail("读取 MKV Tracks 段头失败"); goto done; }
         uint32_t tid; int64_t tsz; int thl;
-        if (ebml_header(hdr, hgot, 0, &tid, &tsz, &thl) != 0 || tid != 0x1654AE6B || tsz <= 0) goto done;
+        if (ebml_header(hdr, hgot, 0, &tid, &tsz, &thl) != 0 || tid != 0x1654AE6B || tsz <= 0) {
+            set_detail("MKV Tracks 段格式异常");
+            goto done;
+        }
         trlen = (int)tsz;
-        if (trlen > 4 << 20) goto done;
+        if (trlen > 4 << 20) { set_detail("MKV Tracks 段过大（%d 字节）", trlen); goto done; }
         trbuf = (uint8_t *)malloc(trlen + 1);
-        if (!trbuf) goto done;
-        if (th_read_at(&th, seg_start + tracks_pos + thl, trbuf, trlen) != trlen) { free(trbuf); goto done; }
+        if (!trbuf) { result = -1; goto done; }
+        if (th_read_at(&th, seg_start + tracks_pos + thl, trbuf, trlen) != trlen) {
+            free(trbuf);
+            set_detail("读取 MKV Tracks 段失败（Range 请求不完整）");
+            goto done;
+        }
         trbuf[trlen] = 0;
     }
     MkvTrack tracks[64];
@@ -1191,6 +1260,8 @@ static int mkv_cues_extract(const char *path, const char *headers,
     int sel = select_mkv_track(tracks, ntracks, want_lang, want_title, want_codec);
     if (sel < 0) {
         __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv no suitable text subtitle track among %d", ntracks);
+        set_detail("MKV 中没有文本字幕轨（仅图片字幕 PGS/VobSub 或非 UTF-8/ASS/SRT 编码），无法提取文本");
+        result = R_NO_TEXT_TRACK;
         goto done;
     }
     for (int i = 0; i < ntracks; i++) {
@@ -1210,20 +1281,29 @@ static int mkv_cues_extract(const char *path, const char *headers,
     {
         uint8_t hdr[32];
         int hgot = th_read_at(&th, seg_start + cues_pos, hdr, sizeof(hdr));
-        if (hgot < 8) goto done;
+        if (hgot < 8) { set_detail("读取 MKV Cues 段头失败"); goto done; }
         uint32_t cid; int64_t csz; int chl;
-        if (ebml_header(hdr, hgot, 0, &cid, &csz, &chl) != 0 || cid != 0x1C53BB6B || csz <= 0) goto done;
+        if (ebml_header(hdr, hgot, 0, &cid, &csz, &chl) != 0 || cid != 0x1C53BB6B || csz <= 0) {
+            set_detail("MKV Cues 索引头异常，无法定位字幕块");
+            goto done;
+        }
         cuelen_raw = (int)csz;
-        if (cuelen_raw > (64 << 20)) goto done;
+        if (cuelen_raw > (64 << 20)) { set_detail("MKV Cues 索引过大（%d 字节）", cuelen_raw); goto done; }
         cuebuf = (uint8_t *)malloc(cuelen_raw + 1);
-        if (!cuebuf) goto done;
-        if (th_read_at(&th, seg_start + cues_pos + chl, cuebuf, cuelen_raw) != cuelen_raw) { free(cuebuf); goto done; }
+        if (!cuebuf) { result = -1; goto done; }
+        if (th_read_at(&th, seg_start + cues_pos + chl, cuebuf, cuelen_raw) != cuelen_raw) {
+            free(cuebuf);
+            set_detail("读取 MKV Cues 索引失败（Range 请求不完整）");
+            goto done;
+        }
         cuebuf[cuelen_raw] = 0;
     }
     int ncues = 0;
     if (parse_cues(cuebuf, cuelen_raw, tracks[sel].num, &cues, &ncues) != 0 || ncues == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv cues has no entries for track %llu -> fallback", (unsigned long long)tracks[sel].num);
+        __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv cues has no entries for track %llu -> refuse full-file fallback", (unsigned long long)tracks[sel].num);
         free(cuebuf);
+        set_detail("所选 MKV 字幕轨在 Cues 索引中没有任何条目，无法定位字幕块，已拒绝整文件读取");
+        result = R_NO_CUES;
         goto done;
     }
     free(cuebuf);
@@ -1266,7 +1346,8 @@ static int mkv_cues_extract(const char *path, const char *headers,
     if (started == 0) {
         free(results);
         pthread_mutex_destroy(&done_mu);
-        result = -8;
+        set_detail("无法启动字幕块拉取线程");
+        result = R_FETCH_FAILED;
         goto done;
     }
     // If fewer threads started than planned, finish uncovered indices serially.
@@ -1350,7 +1431,14 @@ static int mkv_cues_extract(const char *path, const char *headers,
     }
     free(results);
     __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mkv fast path done: %d cues (missing %d)", index, missing);
-    result = index > 0 ? index : -8;
+    if (index > 0) {
+        set_detail("MKV 快速路径：字幕轨 #%llu (%s)，%d 条字幕，缺失 %d 条，仅用 Range 读取索引与字幕块",
+                   (unsigned long long)tracks[sel].num, tracks[sel].codec, index, missing);
+        result = index;
+    } else {
+        set_detail("MKV 快速路径未取到任何字幕（%d 条缺失；可能是服务器不支持多段 Range 或字幕块解析失败）", missing);
+        result = R_FETCH_FAILED;
+    }
 
 done:
     if (fd >= 0) close(fd);
@@ -1360,7 +1448,809 @@ done:
     return result;
 }
 
-/* ---- Legacy demux/decoder path (all formats) ---- */
+/* ---- MP4 / MOV sample-table fast extraction (non-fragmented) ----
+ * Reads only the top-level box headers, the 'moov' box (sample tables) and
+ * the subtitle samples themselves via HTTP Range.  Never reads mdat payload
+ * (i.e. never reads the video/audio payload). */
+
+#define MP4_MAX_TRACKS 32
+
+typedef struct {
+    int id;
+    uint32_t timescale;
+    int64_t media_time; /* from elst, -1 if none */
+    char lang[8];
+    char handler[8];
+    char hname[128];
+    char fmt[8];
+    uint32_t *stts_cnt;
+    uint32_t *stts_delta;
+    int nstts;
+    struct { uint32_t first_chunk, spc, sdi; } *stsc;
+    int nstsc;
+    uint64_t *chunks;
+    int nchunks;
+    uint32_t *sizes;
+    uint32_t const_size;
+    int nsamples;
+    int is_text;
+} Mp4Track;
+
+typedef struct {
+    int64_t off;
+    uint32_t size;
+    int64_t start_ms;
+    int64_t dur_ms;
+} Mp4Sample;
+
+static uint16_t mp4_rb16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t mp4_rb32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t mp4_rb64(const uint8_t *p)
+{
+    return ((uint64_t)mp4_rb32(p) << 32) | (uint64_t)mp4_rb32(p + 4);
+}
+
+static int mp4_box_hdr(const uint8_t *b, int len, int pos, char *type, int64_t *size, int *hdr)
+{
+    if (pos < 0 || pos + 8 > len) return -1;
+    uint64_t sz = mp4_rb32(b + pos);
+    memcpy(type, b + pos + 4, 4);
+    type[4] = 0;
+    int h = 8;
+    if (sz == 1) {
+        if (pos + 16 > len) return -1;
+        sz = mp4_rb64(b + pos + 8);
+        h = 16;
+    } else if (sz == 0) {
+        sz = (uint64_t)(len - pos);
+    }
+    if (sz < (uint64_t)h) return -1;
+    *size = (int64_t)sz;
+    *hdr = h;
+    return 0;
+}
+
+static void mp4_parse_stbl(const uint8_t *b, int len, int off, int end, Mp4Track *t)
+{
+    int pos = off;
+    while (pos + 8 <= end) {
+        char typ[8]; int64_t sz; int h;
+        if (mp4_box_hdr(b, len, pos, typ, &sz, &h) != 0) break;
+        int p = pos + h;
+        int64_t pe64 = (int64_t)pos + sz;
+        if (pe64 > end) pe64 = end;
+        int pe = (int)pe64;
+        if (p <= pe) {
+            if (!strcmp(typ, "stsd")) {
+                if (p + 16 <= pe) {
+                    uint32_t n = mp4_rb32(b + p + 4);
+                    if (n > 0) { memcpy(t->fmt, b + p + 12, 4); t->fmt[4] = 0; }
+                }
+            } else if (!strcmp(typ, "stts")) {
+                if (p + 8 <= pe) {
+                    uint32_t n = mp4_rb32(b + p + 4);
+                    if (n > 0 && n < 200000 && (int64_t)p + 8 + (int64_t)n * 8 <= pe) {
+                        free(t->stts_cnt); free(t->stts_delta);
+                        t->stts_cnt = (uint32_t *)calloc(n, sizeof(uint32_t));
+                        t->stts_delta = (uint32_t *)calloc(n, sizeof(uint32_t));
+                        if (t->stts_cnt && t->stts_delta) {
+                            for (uint32_t i = 0; i < n; i++) {
+                                t->stts_cnt[i] = mp4_rb32(b + p + 8 + 8 * i);
+                                t->stts_delta[i] = mp4_rb32(b + p + 12 + 8 * i);
+                            }
+                            t->nstts = (int)n;
+                        }
+                    }
+                }
+            } else if (!strcmp(typ, "stsc")) {
+                if (p + 8 <= pe) {
+                    uint32_t n = mp4_rb32(b + p + 4);
+                    if (n > 0 && n < 200000 && (int64_t)p + 8 + (int64_t)n * 12 <= pe) {
+                        free(t->stsc);
+                        t->stsc = calloc(n, sizeof(*t->stsc));
+                        if (t->stsc) {
+                            for (uint32_t i = 0; i < n; i++) {
+                                t->stsc[i].first_chunk = mp4_rb32(b + p + 8 + 12 * i);
+                                t->stsc[i].spc = mp4_rb32(b + p + 12 + 12 * i);
+                                t->stsc[i].sdi = mp4_rb32(b + p + 16 + 12 * i);
+                            }
+                            t->nstsc = (int)n;
+                        }
+                    }
+                }
+            } else if (!strcmp(typ, "stsz")) {
+                if (p + 12 <= pe) {
+                    uint32_t csz = mp4_rb32(b + p + 4);
+                    uint32_t n = mp4_rb32(b + p + 8);
+                    if (n < 500000) {
+                        free(t->sizes); t->sizes = NULL;
+                        t->const_size = csz;
+                        t->nsamples = (int)n;
+                        if (csz == 0 && n > 0 && (int64_t)p + 12 + (int64_t)n * 4 <= pe) {
+                            t->sizes = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+                            if (t->sizes) {
+                                for (uint32_t i = 0; i < n; i++)
+                                    t->sizes[i] = mp4_rb32(b + p + 12 + 4 * i);
+                            }
+                        }
+                    }
+                }
+            } else if (!strcmp(typ, "stco") || !strcmp(typ, "co64")) {
+                int wide = !strcmp(typ, "co64");
+                if (p + 8 <= pe) {
+                    uint32_t n = mp4_rb32(b + p + 4);
+                    int esz = wide ? 8 : 4;
+                    if (n > 0 && n < 500000 && (int64_t)p + 8 + (int64_t)n * esz <= pe) {
+                        free(t->chunks);
+                        t->chunks = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+                        if (t->chunks) {
+                            for (uint32_t i = 0; i < n; i++)
+                                t->chunks[i] = wide ? mp4_rb64(b + p + 8 + 8 * i) : (uint64_t)mp4_rb32(b + p + 8 + 4 * i);
+                            t->nchunks = (int)n;
+                        }
+                    }
+                }
+            }
+        }
+        if (sz <= 0) break;
+        pos = pe;
+    }
+}
+
+static void mp4_parse_minf(const uint8_t *b, int len, int off, int end, Mp4Track *t)
+{
+    int pos = off;
+    while (pos + 8 <= end) {
+        char typ[8]; int64_t sz; int h;
+        if (mp4_box_hdr(b, len, pos, typ, &sz, &h) != 0) break;
+        int p = pos + h;
+        int64_t pe64 = (int64_t)pos + sz;
+        if (pe64 > end) pe64 = end;
+        int pe = (int)pe64;
+        if (!strcmp(typ, "stbl") && p <= pe) mp4_parse_stbl(b, len, p, pe, t);
+        if (sz <= 0) break;
+        pos = pe;
+    }
+}
+
+static void mp4_parse_mdia(const uint8_t *b, int len, int off, int end, Mp4Track *t)
+{
+    int pos = off;
+    while (pos + 8 <= end) {
+        char typ[8]; int64_t sz; int h;
+        if (mp4_box_hdr(b, len, pos, typ, &sz, &h) != 0) break;
+        int p = pos + h;
+        int64_t pe64 = (int64_t)pos + sz;
+        if (pe64 > end) pe64 = end;
+        int pe = (int)pe64;
+        if (p <= pe) {
+            if (!strcmp(typ, "mdhd")) {
+                if (p + 4 <= pe) {
+                    uint8_t ver = b[p];
+                    if (ver == 1) {
+                        if (p + 36 <= pe) {
+                            t->timescale = mp4_rb32(b + p + 20);
+                            uint16_t l = mp4_rb16(b + p + 32);
+                            if (l) { t->lang[0] = (char)(((l >> 10) & 31) + 0x60); t->lang[1] = (char)(((l >> 5) & 31) + 0x60); t->lang[2] = (char)((l & 31) + 0x60); t->lang[3] = 0; }
+                        }
+                    } else {
+                        if (p + 24 <= pe) {
+                            t->timescale = mp4_rb32(b + p + 12);
+                            uint16_t l = mp4_rb16(b + p + 20);
+                            if (l) { t->lang[0] = (char)(((l >> 10) & 31) + 0x60); t->lang[1] = (char)(((l >> 5) & 31) + 0x60); t->lang[2] = (char)((l & 31) + 0x60); t->lang[3] = 0; }
+                        }
+                    }
+                }
+            } else if (!strcmp(typ, "hdlr")) {
+                if (p + 24 <= pe) {
+                    memcpy(t->handler, b + p + 8, 4);
+                    t->handler[4] = 0;
+                    int nlen = pe - (p + 24);
+                    if (nlen > (int)sizeof(t->hname) - 1) nlen = (int)sizeof(t->hname) - 1;
+                    if (nlen > 0) {
+                        memcpy(t->hname, b + p + 24, nlen);
+                        t->hname[nlen] = 0;
+                        for (int i = 0; i < nlen; i++) if (t->hname[i] == 0) break;
+                        t->hname[nlen] = 0;
+                    }
+                }
+            } else if (!strcmp(typ, "minf")) {
+                mp4_parse_minf(b, len, p, pe, t);
+            }
+        }
+        if (sz <= 0) break;
+        pos = pe;
+    }
+}
+
+static void mp4_parse_trak(const uint8_t *b, int len, int off, int end, Mp4Track *t)
+{
+    int pos = off;
+    while (pos + 8 <= end) {
+        char typ[8]; int64_t sz; int h;
+        if (mp4_box_hdr(b, len, pos, typ, &sz, &h) != 0) break;
+        int p = pos + h;
+        int64_t pe64 = (int64_t)pos + sz;
+        if (pe64 > end) pe64 = end;
+        int pe = (int)pe64;
+        if (p <= pe) {
+            if (!strcmp(typ, "tkhd")) {
+                if (p + 4 <= pe) {
+                    uint8_t ver = b[p];
+                    if (ver == 1 && p + 24 <= pe) t->id = (int)mp4_rb32(b + p + 20);
+                    else if (ver == 0 && p + 16 <= pe) t->id = (int)mp4_rb32(b + p + 12);
+                }
+            } else if (!strcmp(typ, "edts")) {
+                int q = p;
+                while (q + 8 <= pe) {
+                    char et[8]; int64_t esz; int eh;
+                    if (mp4_box_hdr(b, len, q, et, &esz, &eh) != 0) break;
+                    int ep = q + eh;
+                    int64_t epe = (int64_t)q + esz; if (epe > pe) epe = pe;
+                    if (!strcmp(et, "elst") && ep + 8 <= epe) {
+                        uint8_t ver = b[ep];
+                        uint32_t n = mp4_rb32(b + ep + 4);
+                        if (n > 0) {
+                            if (ver == 1 && ep + 28 <= epe) {
+                                int64_t mt = (int64_t)mp4_rb64(b + ep + 16);
+                                if (mt > 0) t->media_time = mt;
+                            } else if (ver == 0 && ep + 20 <= epe) {
+                                int32_t mt = (int32_t)mp4_rb32(b + ep + 12);
+                                if (mt > 0) t->media_time = mt;
+                            }
+                        }
+                    }
+                    if (esz <= 0) break;
+                    q = (int)epe;
+                }
+            } else if (!strcmp(typ, "mdia")) {
+                mp4_parse_mdia(b, len, p, pe, t);
+            }
+        }
+        if (sz <= 0) break;
+        pos = pe;
+    }
+    if (!t->lang[0]) strcpy(t->lang, "und");
+    t->is_text = (!strcmp(t->handler, "text") || !strcmp(t->handler, "sbtl") ||
+                  !strcmp(t->handler, "subt") || !strcmp(t->handler, "clcp")) &&
+                 !strcmp(t->fmt, "tx3g");
+}
+
+static void mp4_free_track(Mp4Track *t)
+{
+    free(t->stts_cnt); free(t->stts_delta); free(t->stsc); free(t->chunks); free(t->sizes);
+    t->stts_cnt = NULL; t->stts_delta = NULL; t->stsc = NULL; t->chunks = NULL; t->sizes = NULL;
+}
+
+static int mp4_select_track(Mp4Track *tracks, int n, int stream_index,
+                            const char *want_lang, const char *want_title, const char *want_codec)
+{
+    if (stream_index >= 0 && stream_index < n && tracks[stream_index].is_text &&
+        tracks[stream_index].nsamples > 0)
+        return stream_index;
+    int best = -1, best_score = -1;
+    for (int i = 0; i < n; i++) {
+        Mp4Track *t = &tracks[i];
+        if (!t->is_text || t->nsamples <= 0 || t->nstsc <= 0 || t->nchunks <= 0) continue;
+        int score = 1;
+        if (want_title && want_title[0] && t->hname[0]) {
+            if (strcasecmp(t->hname, want_title) == 0) score += 10;
+            else if (strstr(t->hname, want_title) || strstr(want_title, t->hname)) score += 4;
+        }
+        if (want_lang && want_lang[0] && lang_equiv(t->lang, want_lang)) score += 5;
+        if (score > best_score) { best_score = score; best = i; }
+    }
+    (void)want_codec;
+    return best;
+}
+
+static int mp4_build_samples(Mp4Track *t, Mp4Sample **out_samples)
+{
+    int ns = t->nsamples;
+    if (ns <= 0 || t->nchunks <= 0 || t->nstsc <= 0) return -1;
+    if (!t->sizes && t->const_size == 0) return -1;
+    Mp4Sample *arr = (Mp4Sample *)calloc((size_t)ns, sizeof(Mp4Sample));
+    if (!arr) return -1;
+    int si = 0, e = 0;
+    for (int c = 1; c <= t->nchunks && si < ns; c++) {
+        while (e + 1 < t->nstsc && (int64_t)t->stsc[e + 1].first_chunk <= c) e++;
+        uint32_t spc = t->stsc[e].spc;
+        if (spc == 0) spc = 1;
+        uint64_t off = t->chunks[c - 1];
+        for (uint32_t k = 0; k < spc && si < ns; k++) {
+            uint32_t sz = t->sizes ? t->sizes[si] : t->const_size;
+            arr[si].off = (int64_t)off;
+            arr[si].size = sz;
+            off += sz;
+            si++;
+        }
+    }
+    if (si == 0) { free(arr); return -1; }
+    uint32_t ts = t->timescale ? t->timescale : 1000;
+    int idx = 0;
+    int64_t tt = 0;
+    for (int i = 0; i < t->nstts && idx < ns; i++) {
+        uint32_t cnt = t->stts_cnt[i];
+        uint32_t delta = t->stts_delta[i];
+        for (uint32_t j = 0; j < cnt && idx < ns; j++) {
+            arr[idx].start_ms = (int64_t)((tt * 1000LL) / ts);
+            arr[idx].dur_ms = (int64_t)(((int64_t)delta * 1000LL) / ts);
+            tt += delta;
+            idx++;
+        }
+    }
+    for (; idx < ns; idx++) {
+        arr[idx].start_ms = idx > 0 ? arr[idx - 1].start_ms + arr[idx - 1].dur_ms : 0;
+        arr[idx].dur_ms = 1000;
+    }
+    if (t->media_time > 0) {
+        int64_t shift = (int64_t)((t->media_time * 1000LL) / ts);
+        for (int i = 0; i < ns; i++) {
+            arr[i].start_ms -= shift;
+            if (arr[i].start_ms < 0) arr[i].start_ms = 0;
+        }
+    }
+    for (int i = 0; i < ns; i++) {
+        if (arr[i].dur_ms <= 0) {
+            if (i + 1 < ns && arr[i + 1].start_ms > arr[i].start_ms)
+                arr[i].dur_ms = arr[i + 1].start_ms - arr[i].start_ms;
+            else
+                arr[i].dur_ms = 1000;
+        }
+    }
+    *out_samples = arr;
+    return si;
+}
+
+static char *parse_tx3g_sample(const uint8_t *p, int len)
+{
+    if (!p || len < 2) return NULL;
+    int tl = ((int)p[0] << 8) | p[1];
+    if (tl <= 0) return NULL;
+    if (tl > len - 2) tl = len - 2;
+    if (tl <= 0) return NULL;
+    char *raw = (char *)malloc((size_t)tl + 1);
+    if (!raw) return NULL;
+    memcpy(raw, p + 2, (size_t)tl);
+    raw[tl] = 0;
+    char *clean = clean_text(raw);
+    free(raw);
+    return clean;
+}
+
+typedef struct {
+    int tid;
+    int nthreads;
+    const char *url;
+    const char *headers;
+    Mp4Sample *samples;
+    int nsamples;
+    int64_t total;
+    char **results;
+    int *done_count;
+    pthread_mutex_t *done_mu;
+    int missing;
+} Mp4WorkerArg;
+
+static void *mp4_worker(void *argp)
+{
+    Mp4WorkerArg *w = (Mp4WorkerArg *)argp;
+    TlsHttp http;
+    if (th_open(&http, w->url, w->headers) != 0) {
+        w->missing += (w->nsamples + w->nthreads - 1 - w->tid) / w->nthreads;
+        return NULL;
+    }
+    TlsHttp *h = &http;
+    const int BATCH = 24;
+    int last_bucket = -1;
+    for (int base = w->tid * BATCH; base < w->nsamples; base += w->nthreads * BATCH) {
+        int cnt = w->nsamples - base;
+        if (cnt > BATCH) cnt = BATCH;
+
+        /* Per-sample clamped [start, end] intervals. */
+        int64_t ss[24], se[24];
+        int sl[24];
+        int valid[24];
+        int64_t total = w->total;
+        for (int j = 0; j < cnt; j++) {
+            Mp4Sample *sm = &w->samples[base + j];
+            int64_t st = sm->off;
+            int64_t want = (int64_t)sm->size + 8;
+            if (want < 64) want = 64;
+            int64_t en = st + want - 1;
+            if (total > 0 && en >= total) en = total - 1;
+            valid[j] = (st >= 0 && en >= st);
+            ss[j] = st; se[j] = valid[j] ? en : st - 1;
+            sl[j] = valid[j] ? (int)(en - st + 1) : 0;
+            if (sl[j] > 65536) { sl[j] = 65536; se[j] = st + sl[j] - 1; }
+        }
+
+        /* Sort sample indices by start offset, then merge overlapping /
+         * adjacent intervals so the server never has to coalesce ranges
+         * itself (Apache merges overlapping ranges and breaks the mapping). */
+        int order[24];
+        int norder = 0;
+        for (int j = 0; j < cnt; j++) if (valid[j]) order[norder++] = j;
+        for (int a = 1; a < norder; a++) {
+            int key = order[a];
+            int b = a - 1;
+            while (b >= 0 && ss[order[b]] > ss[key]) { order[b + 1] = order[b]; b--; }
+            order[b + 1] = key;
+        }
+        int64_t ms[24], me[24];
+        int mg[24]; /* sample j -> merged group */
+        int mcnt = 0;
+        for (int a = 0; a < norder; a++) {
+            int j = order[a];
+            if (mcnt > 0 && ss[j] <= me[mcnt - 1] + 1) {
+                if (se[j] > me[mcnt - 1]) me[mcnt - 1] = se[j];
+                mg[j] = mcnt - 1;
+            } else {
+                ms[mcnt] = ss[j]; me[mcnt] = se[j];
+                mg[j] = mcnt;
+                mcnt++;
+            }
+        }
+
+        uint8_t *body = NULL;
+        int blen = 0;
+        char boundary[128];
+        int mret = -1;
+        if (mcnt > 0) {
+            int64_t roffs[24];
+            int rlens[24];
+            for (int g = 0; g < mcnt; g++) {
+                roffs[g] = ms[g];
+                int64_t l = me[g] - ms[g] + 1;
+                rlens[g] = l > 65536 ? 65536 : (int)l;
+            }
+            for (int attempt = 0; attempt < 2; attempt++) {
+                mret = th_request_multi(h, roffs, rlens, mcnt, &body, &blen, boundary, sizeof(boundary));
+                if (mret == 0 && boundary[0]) break;
+                if (body) { free(body); body = NULL; }
+            }
+        }
+        int got_multi = (mcnt > 0 && mret == 0 && boundary[0]);
+        if (got_multi) {
+            /* Cache the located part pointer per merged group. */
+            const uint8_t *gdata[24];
+            int glen[24];
+            int gloaded[24];
+            memset(gdata, 0, sizeof(gdata));
+            memset(glen, 0, sizeof(glen));
+            memset(gloaded, 0, sizeof(gloaded));
+            for (int j = 0; j < cnt; j++) {
+                if (!valid[j] || w->samples[base + j].size <= 2) continue;
+                int g = mg[j];
+                if (!gloaded[g]) {
+                    gloaded[g] = 1;
+                    const uint8_t *pd = NULL; int pl = 0;
+                    if (multipart_part(body, blen, boundary, ms[g], &pd, &pl) == 0 && pd && pl > 0) {
+                        gdata[g] = pd; glen[g] = pl;
+                    }
+                }
+                char *text = NULL;
+                if (gdata[g]) {
+                    int64_t delta = ss[j] - ms[g];
+                    if (delta >= 0 && delta < glen[g]) {
+                        int pl = glen[g] - (int)delta;
+                        if (pl > sl[j]) pl = sl[j];
+                        text = parse_tx3g_sample(gdata[g] + delta, pl);
+                    }
+                }
+                if (text && text[0]) w->results[base + j] = text;
+                else { if (text) free(text); w->missing++; }
+            }
+            free(body);
+        } else {
+            if (body) free(body);
+            for (int j = 0; j < cnt; j++) {
+                if (!valid[j] || w->samples[base + j].size <= 2) continue;
+                uint8_t buf[8192];
+                int want = sl[j];
+                if (want > (int)sizeof(buf) - 1) want = (int)sizeof(buf) - 1;
+                if (want < 64) want = 64;
+                int got = th_read_at(h, ss[j], buf, want);
+                if (got <= 0) { th_close(h); got = th_read_at(h, ss[j], buf, want); }
+                if (got <= 0) { w->missing++; continue; }
+                buf[got] = 0;
+                char *text = parse_tx3g_sample(buf, got);
+                if (text && text[0]) w->results[base + j] = text;
+                else { if (text) free(text); w->missing++; }
+            }
+        }
+        pthread_mutex_lock(w->done_mu);
+        *w->done_count += cnt;
+        int d = *w->done_count;
+        if (d / 64 != last_bucket) {
+            last_bucket = d / 64;
+            __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] mp4 progress: %d/%d samples", d, w->nsamples);
+        }
+        pthread_mutex_unlock(w->done_mu);
+    }
+    th_free(&http);
+    return NULL;
+}
+// Fast MP4 path: Range-read top-level box headers + moov + subtitle samples only.
+// Returns samples written (>0) or R_* error code with detail in g_detail.
+static int mp4_extract(const char *path, const char *headers, int stream_index,
+                       const char *want_lang, const char *want_title, const char *want_codec,
+                       const char *out)
+{
+    TlsHttp th;
+    if (th_open(&th, path, headers) != 0) {
+        set_detail("无法连接视频服务器（TLS/TCP 连接失败）");
+        return R_CONNECT_FAILED;
+    }
+    int result = R_PARSE_FAILED;
+    int fd = -1;
+    uint8_t *moov = NULL;
+    Mp4Track tracks[MP4_MAX_TRACKS];
+    memset(tracks, 0, sizeof(tracks));
+    Mp4Sample *samples = NULL;
+    char **results = NULL;
+    int ns = 0;
+    int64_t total = -1;
+
+    // 1. First 64KB: check container brand, also obtains total size from Content-Range.
+    uint8_t *head = (uint8_t *)malloc(65537);
+    if (!head) { result = -1; goto done; }
+    int hgot = th_read_at(&th, 0, head, 65536);
+    if (th.total <= 0) {
+        free(head);
+        set_detail("服务器不支持 HTTP Range（未返回总大小），已拒绝整文件读取");
+        result = R_NO_RANGE;
+        goto done;
+    }
+    total = th.total;
+    if (hgot < 16) {
+        free(head);
+        set_detail("读取 MP4 文件头失败（got=%d）", hgot);
+        goto done;
+    }
+    if (memcmp(head + 4, "ftyp", 4) != 0 && memcmp(head + 4, "styp", 4) != 0 &&
+        memcmp(head + 4, "moov", 4) != 0 && memcmp(head + 4, "mdat", 4) != 0 &&
+        memcmp(head + 4, "free", 4) != 0 && memcmp(head + 4, "wide", 4) != 0 &&
+        memcmp(head + 4, "skip", 4) != 0) {
+        free(head);
+        set_detail("不是 MP4/MOV 文件（文件头类型 %c%c%c%c）",
+                   head[4], head[5], head[6], head[7]);
+        result = R_NOT_MP4;
+        goto done;
+    }
+    free(head);
+
+    // 2. Walk top-level boxes by only reading each box header (16 bytes), skip mdat via size.
+    int64_t moov_off = -1, moov_sz = 0;
+    int moov_hdr = 0;
+    int64_t pos = 0;
+    int boxes = 0;
+    while (pos + 8 <= total && boxes < 64) {
+        uint8_t bh[16];
+        int bgot = th_read_at(&th, pos, bh, 16);
+        if (bgot < 8) break;
+        uint64_t bsz = mp4_rb32(bh);
+        char typ[8];
+        memcpy(typ, bh + 4, 4);
+        typ[4] = 0;
+        int bhdr = 8;
+        if (bsz == 1) {
+            if (bgot < 16) break;
+            bsz = mp4_rb64(bh + 8);
+            bhdr = 16;
+        } else if (bsz == 0) {
+            bsz = (uint64_t)(total - pos);
+        }
+        if (bsz < (uint64_t)bhdr) break;
+        if (!strcmp(typ, "moov")) {
+            moov_off = pos; moov_sz = (int64_t)bsz; moov_hdr = bhdr;
+            break;
+        }
+        pos += (int64_t)bsz;
+        boxes++;
+    }
+    if (moov_off < 0) {
+        set_detail("MP4 中未找到 moov 索引盒（可能未写完或已损坏）");
+        result = R_NO_MOOV;
+        goto done;
+    }
+    int64_t moov_payload = moov_sz - moov_hdr;
+    if (moov_payload <= 0 || moov_payload > (64LL << 20)) {
+        set_detail("MP4 moov 索引大小异常（%lld 字节）", (long long)moov_payload);
+        goto done;
+    }
+    moov = (uint8_t *)malloc((size_t)moov_payload + 1);
+    if (!moov) { result = -1; goto done; }
+    if (th_read_at(&th, moov_off + moov_hdr, moov, (int)moov_payload) != (int)moov_payload) {
+        set_detail("读取 MP4 moov 索引失败（Range 请求不完整）");
+        goto done;
+    }
+    moov[moov_payload] = 0;
+    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
+            "[native] mp4 moov at %lld size %lld (payload %lld of total %lld)",
+            (long long)moov_off, (long long)moov_sz, (long long)moov_payload, (long long)total);
+
+    // 3. Parse moov children: tracks + fragmented (mvex) detection.
+    int fragmented = 0;
+    int ntracks = 0;
+    {
+        int p = 0;
+        int mlen = (int)moov_payload;
+        while (p + 8 <= mlen) {
+            char typ[8]; int64_t sz; int h;
+            if (mp4_box_hdr(moov, mlen, p, typ, &sz, &h) != 0) break;
+            int q = p + h;
+            int64_t qe64 = (int64_t)p + sz;
+            if (qe64 > mlen) qe64 = mlen;
+            int qe = (int)qe64;
+            if (!strcmp(typ, "mvex")) fragmented = 1;
+            if (!strcmp(typ, "trak") && ntracks < MP4_MAX_TRACKS && q <= qe) {
+                memset(&tracks[ntracks], 0, sizeof(tracks[ntracks]));
+                tracks[ntracks].media_time = -1;
+                mp4_parse_trak(moov, mlen, q, qe, &tracks[ntracks]);
+                ntracks++;
+            }
+            if (sz <= 0) break;
+            p = qe;
+        }
+    }
+    if (fragmented) {
+        set_detail("fragmented MP4（moov 内带 mvex，常见于流媒体录制），没有集中 sample table，无法仅取字幕样本，已拒绝整文件读取");
+        result = R_FRAGMENTED_MP4;
+        goto done;
+    }
+    if (ntracks <= 0) {
+        set_detail("MP4 中没有解析到任何轨道");
+        goto done;
+    }
+    for (int i = 0; i < ntracks; i++) {
+        Mp4Track *t = &tracks[i];
+        __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
+                "[native] mp4 track[%d] id=%d handler=%s fmt=%s lang=%s name=%s samples=%d chunks=%d%s",
+                i, t->id, t->handler, t->fmt, t->lang, t->hname, t->nsamples, t->nchunks,
+                t->is_text ? " TEXT" : "");
+    }
+    int sel = mp4_select_track(tracks, ntracks, stream_index, want_lang, want_title, want_codec);
+    if (sel < 0) {
+        set_detail("MP4 中没有 mov_text(tx3g) 文本字幕轨（可能只有图片字幕或字幕格式不支持）");
+        result = R_NO_TEXT_TRACK;
+        goto done;
+    }
+    ns = mp4_build_samples(&tracks[sel], &samples);
+    if (ns <= 0) {
+        set_detail("MP4 字幕轨 sample table 解析失败（stsc/stsz/stco 不完整）");
+        goto done;
+    }
+    // sanity: all samples must be inside file
+    for (int i = 0; i < ns; i++) {
+        if (samples[i].off < 0 || samples[i].off + samples[i].size > total) {
+            set_detail("MP4 字幕轨样本偏移超出文件范围（sample %d off=%lld size=%u total=%lld）",
+                       i, (long long)samples[i].off, samples[i].size, (long long)total);
+            result = R_PARSE_FAILED;
+            goto done;
+        }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
+            "[native] mp4 selected track[%d] id=%d fmt=%s lang=%s name=%s: %d samples",
+            sel, tracks[sel].id, tracks[sel].fmt, tracks[sel].lang, tracks[sel].hname, ns);
+
+    fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { result = -1; goto done; }
+
+    results = (char **)calloc((size_t)ns, sizeof(char *));
+    if (!results) { result = -1; goto done; }
+    int nthreads = 12;
+    if (nthreads > ns) nthreads = ns;
+    if (nthreads < 1) nthreads = 1;
+    pthread_t tids[32];
+    Mp4WorkerArg args[32];
+    int done_count = 0;
+    pthread_mutex_t done_mu;
+    pthread_mutex_init(&done_mu, NULL);
+    int started = 0;
+    for (int t = 0; t < nthreads; t++) {
+        args[t].tid = t;
+        args[t].nthreads = nthreads;
+        args[t].url = path;
+        args[t].headers = headers;
+        args[t].samples = samples;
+        args[t].nsamples = ns;
+        args[t].total = total;
+        args[t].results = results;
+        args[t].done_count = &done_count;
+        args[t].done_mu = &done_mu;
+        args[t].missing = 0;
+        if (pthread_create(&tids[t], NULL, mp4_worker, &args[t]) != 0) break;
+        started++;
+    }
+    if (started == 0) {
+        pthread_mutex_destroy(&done_mu);
+        set_detail("无法启动字幕样本拉取线程");
+        result = R_FETCH_FAILED;
+        goto done;
+    }
+    int missing = 0;
+    for (int t = 0; t < started; t++) {
+        pthread_join(tids[t], NULL);
+        missing += args[t].missing;
+    }
+    pthread_mutex_destroy(&done_mu);
+
+    // Retry failed samples serially on the main connection.
+    int retried = 0, recovered = 0;
+    for (int i = 0; i < ns; i++) {
+        if (results[i] || samples[i].size <= 2) continue;
+        retried++;
+        for (int attempt = 0; attempt < 3 && !results[i]; attempt++) {
+            uint8_t lbuf[8192];
+            int want = (int)samples[i].size + 8;
+            if (want > (int)sizeof(lbuf) - 1) want = (int)sizeof(lbuf) - 1;
+            if (want < 64) want = 64;
+            int got2 = th_read_at(&th, samples[i].off, lbuf, want);
+            if (got2 > 0) {
+                char *text = parse_tx3g_sample(lbuf, got2);
+                if (text && text[0]) { results[i] = text; recovered++; }
+                else if (text) free(text);
+            }
+        }
+    }
+    if (retried > 0) {
+        __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
+                "[native] mp4 retry: %d retried, %d recovered", retried, recovered);
+    }
+
+    int index = 0;
+    for (int i = 0; i < ns; i++) {
+        char *text = results[i];
+        if (!text || !text[0]) { if (text) free(text); continue; }
+        int64_t start_ms = samples[i].start_ms;
+        int64_t end_ms = start_ms + samples[i].dur_ms;
+        if (end_ms <= start_ms) end_ms = start_ms + 1000;
+        char t1[24], t2[24], hdrb[96];
+        fmt_ts(start_ms, t1);
+        fmt_ts(end_ms, t2);
+        index++;
+        int hlen = snprintf(hdrb, sizeof(hdrb), "%d\n%s --> %s\n", index, t1, t2);
+        write_all(fd, hdrb, hlen);
+        write_all(fd, text, (int)strlen(text));
+        write_all(fd, "\n\n", 2);
+        free(text);
+        results[i] = NULL;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs",
+            "[native] mp4 fast path done: %d cues (missing %d)", index, missing);
+    if (index > 0) {
+        set_detail("MP4 快速路径：轨道 #%d (%s/%s)，%d 条字幕，%d 样本，仅用 Range 读取 moov 与字幕样本（总读取约 %lld KB）",
+                   tracks[sel].id, tracks[sel].handler, tracks[sel].hname, index, ns,
+                   (long long)((moov_payload + (int64_t)ns * 4096) / 1024));
+        result = index;
+    } else {
+        set_detail("MP4 快速路径未取到任何字幕（%d 个样本缺失；可能是服务器不支持多段 Range 或 tx3g 解析失败）", missing);
+        result = R_FETCH_FAILED;
+    }
+
+done:
+    if (fd >= 0) close(fd);
+    if (results) {
+        for (int i = 0; i < ns; i++) { if (results[i]) free(results[i]); }
+        free(results);
+    }
+    if (samples) free(samples);
+    if (moov) free(moov);
+    for (int i = 0; i < MP4_MAX_TRACKS; i++) mp4_free_track(&tracks[i]);
+    th_free(&th);
+    return result;
+}
+
+/* ---- Legacy demux/decoder path (LOCAL FILES ONLY; never used for URLs) ---- */
 
 static int legacy_demux_extract(const char *path, const char *headers,
                                 int stream_index, const char *want_lang,
@@ -1530,24 +2420,49 @@ Java_com_eta_neosubs_NativeExtract_extractSubtitle(
     const char *want_title = jtitle ? (*env)->GetStringUTFChars(env, jtitle, NULL) : NULL;
     const char *want_codec = jcodec ? (*env)->GetStringUTFChars(env, jcodec, NULL) : NULL;
     int result = -1;
+    g_detail[0] = 0;
     if (path && out) {
         if (bind_ffmpeg() <= 0) {
+            set_detail("无法加载播放器自带的 libffmpeg.so");
             result = -7;
         } else {
             if (!g_net_inited) { avformat_network_init(); g_net_inited = 1; }
             av_log_set_level(AV_LOG_ERROR);
-            int tnum = -1, is_ass = 0;
-            int fast = mkv_cues_extract(path, headers, want_lang, want_title, want_codec, out, &tnum, &is_ass);
-            if (fast > 0) {
-                __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] fast MKV path result=%d track=%d ass=%d", fast, tnum, is_ass);
-                result = fast;
-            } else if (fast != -8 && fast != 0) {
-                result = fast;
+            int is_net = (strncasecmp(path, "http://", 7) == 0 || strncasecmp(path, "https://", 8) == 0);
+            if (is_net) {
+                /* NETWORK: Range-only fast paths.  Whole-file sequential demux
+                 * is strictly forbidden here; on any mismatch we return a
+                 * specific error + reason instead. */
+                int tnum = -1, is_ass = 0;
+                int r = mkv_cues_extract(path, headers, want_lang, want_title, want_codec, out, &tnum, &is_ass);
+                if (r > 0) {
+                    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] fast MKV path result=%d track=%d ass=%d detail=%s", r, tnum, is_ass, g_detail);
+                    result = r;
+                } else if (r == R_NOT_MKV) {
+                    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] not MKV (%s), trying MP4 fast path", g_detail);
+                    int r2 = mp4_extract(path, headers, (int)stream_index, want_lang, want_title, want_codec, out);
+                    if (r2 == R_NOT_MP4) {
+                        char why[192];
+                        snprintf(why, sizeof(why), "%s", g_detail);
+                        set_detail("不支持的容器（%s），且不是 MKV/MP4，无法仅按索引取字幕块；已拒绝整文件读取", why);
+                        result = R_UNSUPPORTED_CONTAINER;
+                    } else {
+                        result = r2;
+                    }
+                    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] MP4 fast path result=%d detail=%s", result, g_detail);
+                } else {
+                    /* MKV detected but cannot use Range fast path: refuse full-file fallback. */
+                    result = r;
+                    __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] MKV fast path refused result=%d detail=%s", result, g_detail);
+                }
             } else {
-                __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] fallback to demux path");
+                set_detail("本地文件：使用 FFmpeg 本地解复用（不联网、不下载视频流）");
                 result = legacy_demux_extract(path, headers, (int)stream_index, want_lang, want_title, out);
+                __android_log_print(ANDROID_LOG_INFO, "EtaNeoSubs", "[native] local demux result=%d detail=%s", result, g_detail);
             }
         }
+    } else {
+        set_detail("参数为空");
     }
     if (path) (*env)->ReleaseStringUTFChars(env, jpath, path);
     if (headers) (*env)->ReleaseStringUTFChars(env, jheaders, headers);
@@ -1556,4 +2471,10 @@ Java_com_eta_neosubs_NativeExtract_extractSubtitle(
     if (want_title) (*env)->ReleaseStringUTFChars(env, jtitle, want_title);
     if (want_codec) (*env)->ReleaseStringUTFChars(env, jcodec, want_codec);
     return (jint)result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_eta_neosubs_NativeExtract_lastStatus(JNIEnv *env, jclass cls) {
+    (void)cls;
+    return (*env)->NewStringUTF(env, g_detail[0] ? g_detail : "");
 }

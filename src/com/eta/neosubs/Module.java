@@ -61,6 +61,7 @@ public final class Module extends XposedModule {
     private static final AtomicBoolean BUSY = new AtomicBoolean(false);
     private static volatile Class<?> helperCls;
     private static volatile Method helperExtract;
+    private static volatile Method helperStatus;
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
@@ -527,7 +528,15 @@ public final class Module extends XposedModule {
                             Integer.valueOf(fffIndex), langHint, titleHint, codecHint, outPath)).intValue();
                     long dt = System.currentTimeMillis() - t0;
                     long len = out.length();
-                    log("extract result=" + n + " bytes=" + len + " time=" + dt + "ms in=" + inPath);
+                    String status = "";
+                    if (helperStatus != null) {
+                        try {
+                            Object st = helperStatus.invoke(null);
+                            if (st instanceof String) status = (String) st;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    log("extract result=" + n + " bytes=" + len + " time=" + dt + "ms detail=" + status + " in=" + inPath);
                     if (n > 0 && len > 0) {
                         final String goodPath = outPath;
                         final Object fmv = mvObj;
@@ -542,7 +551,9 @@ public final class Module extends XposedModule {
                             }
                         });
                     } else {
-                        fail(fctx, extractError(n));
+                        String em = extractError(n);
+                        if (status.length() > 0) em = em + "：" + status;
+                        fail(fctx, em);
                     }
                 } catch (Throwable th) {
                     log("extract exception: " + th);
@@ -810,8 +821,11 @@ public final class Module extends XposedModule {
         String soPath = moduleLibDir + "/libneosubext.so";
         load.invoke(null, soPath);
         Method ex = c.getMethod("extractSubtitle", String.class, String.class, int.class, String.class, String.class, String.class, String.class);
+        Method st = null;
+        try { st = c.getMethod("lastStatus"); } catch (Throwable ignored) {}
         helperCls = c;
         helperExtract = ex;
+        helperStatus = st;
         log("native helper loaded: so=" + soPath + " searchPath=" + searchPath);
     }
 
@@ -825,6 +839,15 @@ public final class Module extends XposedModule {
             case -5: return "该字幕格式没有可用解码器";
             case -6: return "字幕解码失败";
             case -7: return "无法加载应用的 FFmpeg 库";
+            case -10: return "无法连接视频服务器";
+            case -11: return "服务器不支持 HTTP Range，无法只取字幕索引";
+            case -12: return "视频索引解析失败";
+            case -13: return "视频缺少 Cues 索引，无法只读取字幕块";
+            case -14: return "没有可提取的文本字幕轨";
+            case -15: return "分片(fragmented) MP4 不支持仅取字幕样本";
+            case -16: return "MP4 缺少 moov 索引";
+            case -17: return "不支持的视频容器格式";
+            case -18: return "字幕样本拉取失败";
             default: return "提取失败（错误码 " + code + "）";
         }
     }

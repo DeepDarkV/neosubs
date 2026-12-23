@@ -9,6 +9,9 @@ public final class NativeExtract {
     public static native int extractSubtitle(String path, String headers, int streamIndex,
             String lang, String title, String codecHint, String outPath);
 
+    /** Human readable status / refusal reason of the last extraction. */
+    public static native String lastStatus();
+
     public static void load(String soPath) {
         System.load(soPath);
     }
