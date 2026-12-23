@@ -94,11 +94,31 @@ final class Progressive {
     static final class Entry {
         long start;   // ms
         long end;     // ms
-        String text;  // original text (may contain newlines)
+        String text;  // original text (may contain newlines and formatting tags)
         String trans; // translated text, null while pending
         boolean failed;
         boolean visible; // trans was present when mpv last loaded/reloaded the track
+        // ---- formatting tags preserved from the source cue ----
+        String plain;     // dialogue with all formatting tags stripped (used for translation/cache)
+        String prefix;    // leading ASS override blocks, e.g. {\an8}
+        String suffix;    // trailing ASS override blocks, e.g. {\i0}
+        String wrapOpen;  // outer HTML-style formatting tags enclosing the whole cue, e.g. <font color="#ff0"><i>
+        String wrapClose; // matching closing tags, e.g. </i></font>
     }
+
+    // formatting markup recognized in SRT cues (HTML-style tags + ASS override blocks)
+    private static final Pattern ASS_BLOCK_LEAD =
+            Pattern.compile("^\\{\\\\[^}]*\\}");
+    private static final Pattern ASS_BLOCK_TRAIL =
+            Pattern.compile("\\{\\\\[^}]*\\}$");
+    private static final Pattern HTML_TAG =
+            Pattern.compile("(?i)^<\\s*(/?)\\s*(i|b|u|s|font)(?:\\s+[^>]*)?\\s*>");
+    private static final Pattern HTML_TAG_TRAIL =
+            Pattern.compile("(?i)</\\s*(i|b|u|s|font)\\s*>$");
+    private static final Pattern STRIP_MARKUP =
+            Pattern.compile("(?i)</?\\s*(?:i|b|u|s|font)(?:\\s+[^>]*)?\\s*>|<br\\s*/?>|\\{\\\\[^}]*\\}");
+    private static final Pattern SCAN_TAG =
+            Pattern.compile("(?i)</?\\s*(i|b|u|s|font)(?:\\s+[^>]*)?\\s*>");
 
     static final class Session {
         volatile boolean stop;
@@ -443,9 +463,9 @@ final class Progressive {
             int idx = idxs.get(k);
             Entry e = s.entries.get(idx);
             if (e.trans != null || e.failed) continue;
-            String cached = cacheLookup(s, e.text);
+            String cached = cacheLookup(s, plainOf(e));
             if (cached != null) {
-                e.trans = cached;
+                e.trans = applyFormat(e, cached);
                 s.done++;
                 s.realDone++;
                 s.fallbackStreak = 0;
@@ -475,10 +495,11 @@ final class Progressive {
                 }
                 Entry e = s.entries.get(idx);
                 if (e.trans != null || e.failed) continue;
-                Tr r = callHw4K(s, prepText(e.text));
-                if (r.err == null && validResult(r.text, e.text)) {
-                    e.trans = cleanTrans(r.text);
-                    cacheStore(s, e.text, e.trans);
+                String srcPlain = plainOf(e);
+                Tr r = callHw4K(s, srcPlain);
+                if (r.err == null && validResult(r.text, srcPlain)) {
+                    e.trans = applyFormat(e, cleanTrans(r.text));
+                    cacheStore(s, srcPlain, e.trans);
                     s.done++;
                     s.realDone++;
                     s.consecutiveFailures = 0;
@@ -488,10 +509,10 @@ final class Progressive {
                     String msg = r.err != null ? r.err : "empty result";
                     log("line " + idx + " failed: " + msg);
                     // retry once for single-line failure
-                    Tr r2 = callHw4K(s, prepText(e.text));
-                    if (r2.err == null && validResult(r2.text, e.text)) {
-                        e.trans = cleanTrans(r2.text);
-                        cacheStore(s, e.text, e.trans);
+                    Tr r2 = callHw4K(s, srcPlain);
+                    if (r2.err == null && validResult(r2.text, srcPlain)) {
+                        e.trans = applyFormat(e, cleanTrans(r2.text));
+                        cacheStore(s, srcPlain, e.trans);
                         s.done++;
                         s.realDone++;
                         s.consecutiveFailures = 0;
@@ -547,7 +568,10 @@ final class Progressive {
             StringBuilder prompt = new StringBuilder();
             prompt.append("You are an expert movie subtitle translator. Translate the following numbered lines accurately into ")
                     .append(s.normLang).append(".\n");
-            prompt.append("Strict Output Format: [index] translated_text (one line per item, no other words):\n\n");
+            prompt.append("Strict Output Format: [index] translated_text (one line per item, no other words):\n");
+            prompt.append("Formatting: keep every formatting tag in the source line exactly as written — ")
+                    .append("HTML-style tags like <i>...</i>, <b>, <u>, <font color=...> and ASS override blocks like {\\an8} — ")
+                    .append("do not translate, rename, reorder or drop them; translate only the dialogue text between tags.\n\n");
             for (int k = 0; k < idxs.size(); k++) {
                 Entry e = s.entries.get(idxs.get(k));
                 prompt.append("[").append(k + 1).append("] ").append(prepText(e.text)).append("\n");
@@ -595,9 +619,10 @@ final class Progressive {
                 String tr = parsed.get(k + 1);
                 if (tr == null) return false;
                 Entry e = s.entries.get(idx);
-                if (!validResult(tr, e.text)) tr = e.text; // keep something rather than nothing
-                e.trans = cleanTrans(tr);
-                cacheStore(s, e.text, e.trans);
+                String srcPlain = plainOf(e);
+                if (!validResult(tr, srcPlain)) tr = srcPlain; // keep something rather than nothing
+                e.trans = applyFormat(e, cleanTrans(tr));
+                cacheStore(s, srcPlain, e.trans);
                 s.done++;
                 s.realDone++;
                 changed = true;
@@ -744,6 +769,147 @@ final class Progressive {
     }
 
     // =====================================================================
+    // helpers: formatting tag preservation
+    // =====================================================================
+
+    /** Dialogue text without markup, used for translation requests and cache keys. */
+    private static String plainOf(Entry e) {
+        if (e == null) return "";
+        if (e.plain != null && e.plain.length() > 0) return e.plain;
+        return collapseWs(stripMarkup(e.text == null ? "" : e.text));
+    }
+
+    private static String collapseWs(String s) {
+        if (s == null) return "";
+        return s.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+    }
+
+    private static String stripMarkup(String s) {
+        if (s == null) return "";
+        String t = s.replaceAll("(?i)<br\\s*/?>", " ");
+        return STRIP_MARKUP.matcher(t).replaceAll("");
+    }
+
+    /**
+     * Split a cue into plain dialogue plus the source formatting that can be
+     * re-applied to a translated line: leading/trailing ASS override blocks
+     * (e.g. {\an8}) and outer HTML-style tags wrapping the whole cue
+     * (e.g. <i>...</i> or <font color="#ff0"><i>...</i></font>).
+     */
+    private static void analyzeMarkup(Entry e) {
+        String raw = e.text == null ? "" : e.text;
+        String s = raw.replace("\r\n", "\n").replace('\r', '\n').trim();
+        StringBuilder pre = new StringBuilder();
+        StringBuilder suf = new StringBuilder();
+        while (true) {
+            Matcher m = ASS_BLOCK_LEAD.matcher(s);
+            if (!m.find()) break;
+            pre.append(m.group());
+            s = s.substring(m.end()).trim();
+        }
+        while (true) {
+            Matcher m = ASS_BLOCK_TRAIL.matcher(s);
+            if (!m.find()) break;
+            suf.insert(0, m.group());
+            s = s.substring(0, m.start()).trim();
+        }
+        String core = s;
+        StringBuilder opens = new StringBuilder();
+        StringBuilder closes = new StringBuilder();
+        // peel matching outer pairs: <i><b>Hello</b></i> -> <i><b> + </b></i>
+        while (true) {
+            Matcher mo = HTML_TAG.matcher(s);
+            if (!mo.find() || "/".equals(mo.group(1))) break;
+            String openTag = mo.group();
+            String name = mo.group(2).toLowerCase(Locale.ROOT);
+            String rest = s.substring(mo.end()).trim();
+            Matcher mc = HTML_TAG_TRAIL.matcher(rest);
+            if (!mc.find() || !mc.group(1).equalsIgnoreCase(name)) break;
+            opens.append(openTag);
+            closes.insert(0, mc.group());
+            s = rest.substring(0, mc.start()).trim();
+        }
+        if (opens.length() == 0) s = core;
+        String plain = collapseWs(stripMarkup(s));
+        if (plain.length() == 0) {
+            plain = collapseWs(stripMarkup(raw));
+            if (plain.length() == 0) plain = collapseWs(raw);
+            opens.setLength(0);
+            closes.setLength(0);
+        }
+        e.plain = plain;
+        e.prefix = pre.toString();
+        e.suffix = suf.toString();
+        e.wrapOpen = opens.toString();
+        e.wrapClose = closes.toString();
+    }
+
+    /**
+     * Re-apply the source cue's formatting around a translated line.
+     * Deterministic for outer wrapper / ASS positioning tags; inner tags kept
+     * by the LLM are also balanced so a dropped closing tag cannot leak style
+     * into following cues.
+     */
+    private static String applyFormat(Entry e, String trans) {
+        String t = trans == null ? "" : trans.trim();
+        if (e == null) return t;
+        String pre = e.prefix == null ? "" : e.prefix;
+        String suf = e.suffix == null ? "" : e.suffix;
+        String wo = e.wrapOpen == null ? "" : e.wrapOpen;
+        String wc = e.wrapClose == null ? "" : e.wrapClose;
+        if (pre.length() > 0 && t.startsWith(pre)) {
+            t = t.substring(pre.length()).trim();
+        }
+        if (suf.length() > 0 && t.endsWith(suf)) {
+            t = t.substring(0, t.length() - suf.length()).trim();
+        }
+        if (wo.length() > 0 && wc.length() > 0
+                && t.startsWith(wo) && t.endsWith(wc)
+                && t.length() >= wo.length() + wc.length()) {
+            t = t.substring(wo.length(), t.length() - wc.length()).trim();
+        }
+        t = balanceTags(t);
+        if (t.length() == 0) return "";
+        return pre + wo + t + wc + suf;
+    }
+
+    /** Drop stray closing tags and auto-close unmatched opening tags. */
+    private static String balanceTags(String s) {
+        if (s == null || s.length() == 0) return "";
+        Matcher m = SCAN_TAG.matcher(s);
+        StringBuilder out = new StringBuilder();
+        List<String> stack = new ArrayList<String>();
+        int last = 0;
+        while (m.find()) {
+            out.append(s.substring(last, m.start()));
+            last = m.end();
+            String tag = m.group();
+            String name = m.group(1).toLowerCase(Locale.ROOT);
+            boolean closing = tag.substring(1).trim().startsWith("/");
+            if (closing) {
+                int pos = stack.lastIndexOf(name);
+                if (pos >= 0) {
+                    while (stack.size() - 1 > pos) {
+                        String n = stack.remove(stack.size() - 1);
+                        out.append("</").append(n).append(">");
+                    }
+                    stack.remove(stack.size() - 1);
+                    out.append(tag);
+                }
+                // stray closing tag: drop it
+            } else {
+                stack.add(name);
+                out.append(tag);
+            }
+        }
+        out.append(s.substring(last));
+        for (int i = stack.size() - 1; i >= 0; i--) {
+            out.append("</").append(stack.get(i)).append(">");
+        }
+        return out.toString();
+    }
+
+    // =====================================================================
     // helpers: validity/format
     // =====================================================================
     private static String prepText(String text) {
@@ -813,6 +979,7 @@ final class Progressive {
                 e.start = st;
                 e.end = en;
                 e.text = text;
+                analyzeMarkup(e);
                 out.add(e);
             }
         }

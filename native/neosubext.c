@@ -674,18 +674,193 @@ static size_t sanitize_utf8(char *s)
     return w;
 }
 
+typedef struct {
+    char code;          /* i b u s f */
+    char color[8];      /* RRGGBB for 'f' */
+} AssStyle;
+
+static void app_str(char *out, size_t *w, const char *s) {
+    while (*s) out[(*w)++] = *s++;
+}
+
+static void style_open(char *out, size_t *w, const AssStyle *t) {
+    switch (t->code) {
+        case 'i': app_str(out, w, "<i>"); break;
+        case 'b': app_str(out, w, "<b>"); break;
+        case 'u': app_str(out, w, "<u>"); break;
+        case 's': app_str(out, w, "<s>"); break;
+        case 'f':
+            app_str(out, w, "<font color=\"#");
+            app_str(out, w, t->color);
+            app_str(out, w, "\">");
+            break;
+        default: break;
+    }
+}
+
+static void style_close(char *out, size_t *w, char code) {
+    switch (code) {
+        case 'i': app_str(out, w, "</i>"); break;
+        case 'b': app_str(out, w, "</b>"); break;
+        case 'u': app_str(out, w, "</u>"); break;
+        case 's': app_str(out, w, "</s>"); break;
+        case 'f': app_str(out, w, "</font>"); break;
+        default: break;
+    }
+}
+
+static void style_open_stack(char *out, size_t *w, AssStyle *stack, int *sp, const AssStyle *t) {
+    style_open(out, w, t);
+    if (*sp < 8) stack[(*sp)++] = *t;
+}
+
+static void style_close_stack(char *out, size_t *w, AssStyle *stack, int *sp, char code) {
+    int idx = -1;
+    for (int k = *sp - 1; k >= 0; k--) {
+        if (stack[k].code == code) { idx = k; break; }
+    }
+    if (idx < 0) return;
+    AssStyle tmp[8];
+    int tn = 0;
+    while (*sp - 1 > idx) {
+        AssStyle t = stack[--(*sp)];
+        style_close(out, w, t.code);
+        tmp[tn++] = t;
+    }
+    AssStyle t = stack[--(*sp)];
+    style_close(out, w, t.code);
+    for (int k = tn - 1; k >= 0; k--) style_open_stack(out, w, stack, sp, &tmp[k]);
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Parse BGR hex from ASS color value and write RRGGBB into out. */
+static void parse_ass_color(const char *p, int len, char out[8]) {
+    char hex[8] = "000000";
+    int k = 0;
+    for (int i = 0; i < len && k < 6; i++) {
+        if (hexval(p[i]) < 0) continue;
+        hex[k++] = p[i];
+    }
+    /* ASS colors are &HBBGGRR (possibly shorter, right-aligned) */
+    while (k < 6) { for (int i = k; i > 0; i--) hex[i] = hex[i - 1]; hex[0] = '0'; k++; }
+    /* hex[0..1]=BB, [2..3]=GG, [4..5]=RR -> RRGGBB */
+    out[0] = hex[4]; out[1] = hex[5];
+    out[2] = hex[2]; out[3] = hex[3];
+    out[4] = hex[0]; out[5] = hex[1];
+    out[6] = '\0';
+}
+
+static void handle_ass_command(const char *cmd, int len, char *out, size_t *w,
+                               AssStyle *stack, int *sp) {
+    if (len <= 0) return;
+    /* color: \c, \c&H...&, \1c&H...& */
+    int isColor = (cmd[0] == 'c' && (len == 1 || cmd[1] == '&'))
+            || (len >= 2 && cmd[0] == '1' && cmd[1] == 'c');
+    if (isColor) {
+        const char *val = NULL;
+        int vlen = 0;
+        if (cmd[0] == '1') {
+            if (len >= 3 && cmd[2] == '&') { val = cmd + 3; vlen = len - 3; }
+        } else {
+            if (len >= 2 && cmd[1] == '&') { val = cmd + 2; vlen = len - 2; }
+        }
+        if (val && vlen > 0 && (*val == 'H' || *val == 'h')) { val++; vlen--; }
+        int any = 0;
+        if (val) {
+            for (int i = 0; i < vlen && val[i] != '&'; i++) {
+                if (hexval(val[i]) >= 0) any = 1;
+            }
+        }
+        if (any) {
+            AssStyle t;
+            t.code = 'f';
+            parse_ass_color(val, vlen, t.color);
+            style_close_stack(out, w, stack, sp, 'f');
+            style_open_stack(out, w, stack, sp, &t);
+        } else {
+            style_close_stack(out, w, stack, sp, 'f');
+        }
+        return;
+    }
+    /* \an1..\an9 positioning: keep as ASS override block for the Java side/mpv */
+    if (len >= 3 && cmd[0] == 'a' && cmd[1] == 'n' && cmd[2] >= '1' && cmd[2] <= '9') {
+        app_str(out, w, "{\\an");
+        out[(*w)++] = cmd[2];
+        out[(*w)++] = '}';
+        return;
+    }
+    /* reset all inline styles */
+    if (cmd[0] == 'r') {
+        while (*sp > 0) {
+            AssStyle t = stack[--(*sp)];
+            style_close(out, w, t.code);
+        }
+        return;
+    }
+    /* i / b / u / s toggles */
+    char code = cmd[0];
+    if (code == 'i' || code == 'b' || code == 'u' || code == 's') {
+        if (len > 1 && !(cmd[1] >= '0' && cmd[1] <= '9')) return; /* e.g. \blur, \iclip */
+        int val = 0;
+        for (int i = 1; i < len; i++) {
+            if (cmd[i] >= '0' && cmd[i] <= '9') val = val * 10 + (cmd[i] - '0');
+            else break;
+        }
+        int on;
+        if (len == 1) on = 0;
+        else if (code == 'b') on = (val >= 500 || val == 1);
+        else on = (val != 0);
+        if (on) {
+            AssStyle t;
+            t.code = code;
+            t.color[0] = 0;
+            style_open_stack(out, w, stack, sp, &t);
+        } else {
+            style_close_stack(out, w, stack, sp, code);
+        }
+        return;
+    }
+}
+
 static char *clean_text(const char *src) {
     if (!src) return NULL;
     size_t n = strlen(src);
-    char *out = (char *)malloc(n + 1);
+    char *out = (char *)malloc(n * 4 + 64);
     if (!out) return NULL;
     size_t w = 0;
-    int in_brace = 0;
+    AssStyle stack[8];
+    int sp = 0;
     for (size_t i = 0; i < n; i++) {
         char c = src[i];
-        if (c == '{') { in_brace = 1; continue; }
-        if (c == '}' && in_brace) { in_brace = 0; continue; }
-        if (in_brace) continue;
+        if (c == '{') {
+            size_t j = i + 1;
+            while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
+            if (j < n && src[j] == '\\') {
+                const char *close = strchr(src + j, '}');
+                if (close) {
+                    const char *p = src + j;
+                    const char *end = close;
+                    while (p < end) {
+                        if (*p == '\\') p++;
+                        if (p >= end) break;
+                        const char *q = p;
+                        while (q < end && *q != '\\') q++;
+                        handle_ass_command(p, (int)(q - p), out, &w, stack, &sp);
+                        p = q;
+                    }
+                    i = (size_t)(close - src);
+                    continue;
+                }
+            }
+            out[w++] = c;
+            continue;
+        }
         if (c == '\\' && i + 1 < n) {
             char d = src[i + 1];
             if (d == 'N' || d == 'n') { out[w++] = '\n'; i++; continue; }
@@ -693,6 +868,10 @@ static char *clean_text(const char *src) {
         }
         if (c == '\r') continue;
         out[w++] = c;
+    }
+    while (sp > 0) {
+        AssStyle t = stack[--sp];
+        style_close(out, &w, t.code);
     }
     out[w] = '\0';
     w = sanitize_utf8(out);
