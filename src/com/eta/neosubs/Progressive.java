@@ -171,7 +171,9 @@ final class Progressive {
             String content = readText(src);
             List<Entry> entries = parseSrt(content);
             if (entries == null || entries.isEmpty()) {
-                log("progressive: parsed 0 entries from " + src.getName() + ", fallback to app");
+                log("progressive: parsed 0 entries from " + src.getName()
+                        + " (chars=" + content.length()
+                        + " arrows=" + countArrows(content) + "), fallback to app");
                 return null;
             }
 
@@ -814,6 +816,17 @@ final class Progressive {
         return out;
     }
 
+    private static int countArrows(String s) {
+        int n = 0, from = 0;
+        while (s != null) {
+            int p = s.indexOf("-->", from);
+            if (p < 0) break;
+            n++;
+            from = p + 3;
+        }
+        return n;
+    }
+
     private static boolean isDigits(String s) {
         if (s.length() == 0) return false;
         for (int i = 0; i < s.length(); i++) {
@@ -1288,13 +1301,31 @@ final class Progressive {
         }
         String s = strictDecode(b, "UTF-8");
         if (s != null) return s;
+        // Invalid UTF-8 bytes (some MKV tracks carry stray binary bytes such as
+        // "\x83\x05\xc6" between cues).  A lossy UTF-8 decode keeps every valid
+        // character and newline intact, so prefer it whenever the result still
+        // looks like SRT.  Never let UTF-16 mis-decode a single-byte text file.
+        String lossy = new String(b, Charset.forName("UTF-8"));
+        if (looksLikeSrt(lossy)) return lossy;
+        s = strictDecode(b, "GBK");
+        if (s != null && looksLikeSrt(s)) return s;
+        s = strictDecode(b, "GB18030");
+        if (s != null && looksLikeSrt(s)) return s;
+        s = strictDecode(b, "UTF-16LE");
+        if (s != null && looksLikeSrt(s)) return s;
+        s = strictDecode(b, "UTF-16BE");
+        if (s != null && looksLikeSrt(s)) return s;
         s = strictDecode(b, "GBK");
         if (s != null) return s;
         s = strictDecode(b, "GB18030");
         if (s != null) return s;
         s = strictDecode(b, "UTF-16LE");
         if (s != null && looksLikeText(s)) return s;
-        return new String(b, Charset.forName("UTF-8"));
+        return lossy;
+    }
+
+    private static boolean looksLikeSrt(String s) {
+        return s != null && s.indexOf("-->") >= 0;
     }
 
     private static String strictDecode(byte[] b, String cs) {

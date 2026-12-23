@@ -635,6 +635,45 @@ static void fmt_ts(int64_t ms, char *out) {
     snprintf(out, 24, "%02d:%02d:%02d,%03d", h, m, s, (int)ms);
 }
 
+/* Drop invalid UTF-8 sequences and control characters so the SRT we emit is
+ * always valid UTF-8.  Some Matroska tracks carry stray binary bytes (e.g.
+ * "\x83\x05\xc6" between cues) that would make downstream parsers reject
+ * the whole file. */
+static size_t sanitize_utf8(char *s)
+{
+    size_t n = strlen(s), w = 0, i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            if (c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7F)) s[w++] = (char)c;
+            i++;
+            continue;
+        }
+        int len = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else { i++; continue; }
+        if (i + len > n) break;
+        int ok = 1;
+        for (int k = 1; k < len; k++) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = 0; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok || (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            i++;
+            continue;
+        }
+        for (int k = 0; k < len; k++) s[w++] = s[i + k];
+        i += len;
+    }
+    s[w] = 0;
+    return w;
+}
+
 static char *clean_text(const char *src) {
     if (!src) return NULL;
     size_t n = strlen(src);
@@ -656,6 +695,7 @@ static char *clean_text(const char *src) {
         out[w++] = c;
     }
     out[w] = '\0';
+    w = sanitize_utf8(out);
     size_t start = 0;
     while (out[start] == ' ' || out[start] == '\t' || out[start] == '\n') start++;
     size_t end = w;
@@ -923,7 +963,8 @@ static int cmp_cue(const void *a, const void *b) {
 
 // Parse one subtitle block element from an in-memory buffer at position q.
 // Returns malloc'd cleaned text or NULL.
-static char *parse_sub_from_buf(const uint8_t *buf, int got, int q, const char *codec) {
+static char *parse_sub_from_buf(const uint8_t *buf, int got, int q, const char *codec,
+                                int want_track) {
     if (q < 0 || q >= got) return NULL;
     uint32_t id; int64_t sz; int hl;
     if (ebml_header(buf, got, q, &id, &sz, &hl) != 0) return NULL;
@@ -953,6 +994,10 @@ static char *parse_sub_from_buf(const uint8_t *buf, int got, int q, const char *
     int used = 0;
     int tn = vint_num(buf, got, bstart, &used);
     if (tn < 0 || used <= 0) return NULL;
+    /* Cue offsets can land a few bytes before the real BlockGroup and the
+     * scan may hit a BlockAdditional or another element first; require the
+     * block's track number to match the selected subtitle track. */
+    if (want_track > 0 && tn != want_track) return NULL;
     int payload_start = bstart + used + 3;
     if (payload_start > got) return NULL;
     int payload_end = got;
@@ -1028,6 +1073,7 @@ typedef struct {
     int *done_count;
     pthread_mutex_t *done_mu;
     int missing;
+    int track_num;
 } MkvWorkerArg;
 
 static void *mkv_worker(void *argp) {
@@ -1070,7 +1116,7 @@ static void *mkv_worker(void *argp) {
                     for (int k = 0; k <= maxk; k++) {
                         uint8_t b0 = tmp[k];
                         if (b0 != 0xA3 && b0 != 0xA0 && b0 != 0xA1) continue;
-                        text = parse_sub_from_buf(tmp, pl, k, w->codec);
+                        text = parse_sub_from_buf(tmp, pl, k, w->codec, w->track_num);
                         if (text) break;
                     }
                 }
@@ -1092,7 +1138,7 @@ static void *mkv_worker(void *argp) {
                 for (int k = 0; k <= maxk; k++) {
                     uint8_t b0 = buf[k];
                     if (b0 != 0xA3 && b0 != 0xA0 && b0 != 0xA1) continue;
-                    text = parse_sub_from_buf(buf, got, k, w->codec);
+                    text = parse_sub_from_buf(buf, got, k, w->codec, w->track_num);
                     if (text) break;
                 }
                 if (text && text[0]) w->results[base + j] = text;
@@ -1339,6 +1385,7 @@ static int mkv_cues_extract(const char *path, const char *headers,
         args[t].done_count = &done_count;
         args[t].done_mu = &done_mu;
         args[t].missing = 0;
+        args[t].track_num = (int)tracks[sel].num;
         if (pthread_create(&tids[t], NULL, mkv_worker, &args[t]) != 0) break;
         started++;
     }
@@ -1365,7 +1412,7 @@ static int mkv_cues_extract(const char *path, const char *headers,
                 for (int k = 0; k <= maxk; k++) {
                     uint8_t b0 = lbuf[k];
                     if (b0 != 0xA3 && b0 != 0xA0 && b0 != 0xA1) continue;
-                    text = parse_sub_from_buf(lbuf, got2, k, tracks[sel].codec);
+                    text = parse_sub_from_buf(lbuf, got2, k, tracks[sel].codec, (int)tracks[sel].num);
                     if (text) break;
                 }
                 if (text && text[0]) results[i] = text;
@@ -1397,7 +1444,7 @@ static int mkv_cues_extract(const char *path, const char *headers,
                 for (int k = 0; k <= maxk; k++) {
                     uint8_t b0 = lbuf[k];
                     if (b0 != 0xA3 && b0 != 0xA0 && b0 != 0xA1) continue;
-                    text = parse_sub_from_buf(lbuf, got2, k, tracks[sel].codec);
+                    text = parse_sub_from_buf(lbuf, got2, k, tracks[sel].codec, (int)tracks[sel].num);
                     if (text) break;
                 }
                 if (text && text[0]) { results[i] = text; recovered++; }
