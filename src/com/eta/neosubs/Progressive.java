@@ -916,7 +916,25 @@ final class Progressive {
         }
     }
 
+    /**
+     * NeoPlayer shows a second on-screen subtitle line when a secondary track
+     * is selected (mpv secondary-sid). mpv has a separate visibility switch
+     * for it which some builds/states leave at "no", in which case checking
+     * both tracks only shows the primary one. Force it back on whenever we
+     * touch the subtitle track so dual subtitles keep working.
+     */
+    private static void ensureSecondaryVisible() {
+        try {
+            String v = Module.mpvStr("secondary-sub-visibility");
+            if (!"yes".equals(v)) {
+                Module.mpvCmd("set", "secondary-sub-visibility", "yes");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void flush(Session s, boolean force) {
+        ensureSecondaryVisible();
         long now = System.currentTimeMillis();
         if (!force && now - s.lastWrite < 700L) return;
         try {
@@ -997,6 +1015,7 @@ final class Progressive {
     }
 
     private static void reload(Session s, boolean force) {
+        ensureSecondaryVisible();
         long now = System.currentTimeMillis();
         if (!force && now - s.lastReload < RELOAD_MIN_INTERVAL_MS) return;
         if (s.sid < 0) {
