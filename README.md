@@ -28,6 +28,10 @@
    - 已适配版本：日志记录 `Compat: NeoPlayer versionCode=1101 (1.8.6-playstore) 已适配`；
    - 未适配版本：日志 + toast 告警，并回退到 1101 的映射继续尝试（可能失效，需更新模块）。
 
+## 下载
+
+从 Releases 页面下载可直接刷入的安装包：`neosubs-v1.00.01.apk`（GitHub：https://github.com/DeepDarkV/neosubs/releases/latest ；内网 GitLab：项目 Releases 页）。校验用的 MD5 见对应 Release 说明。
+
 ## 安装
 
 1. 编译或下载 release 中的 APK；
