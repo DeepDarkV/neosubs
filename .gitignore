@@ -1,0 +1,24 @@
+# 构建产物与中间目录
+/stubapi/
+/out/
+/dex/
+/apk/
+/extstub/
+/extout/
+/extdex/
+/signout/
+/unsigned.apk
+/signed.apk
+/AndroidManifest.xml
+/resources.arsc
+*.class
+*.dex
+
+# 本地签名材料与依赖（不入库）
+ks.p12
+*.p12
+*.jks
+*.keystore
+android-all.jar
+r8.jar
+apksig.jar
