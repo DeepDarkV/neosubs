@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.00.08 — 2026-12-25
+
+- 修复 SMB / FTP 连接下无法提取内嵌字幕：`Module.resolveDirect()` 此前把所有网络连接都交给 `nd0.O0()` 拼成 `http(s)://host:port/path/file`，但那只适用于 WebDAV；SMB 连接被拼成 `http://<smb主机>:445/...`（FTP 为 :21），原生提取器按 HTTP Range 去连 445 端口，约 30 秒超时后报 `-11 服务器不支持 HTTP Range（未返回总大小）`。
+- 现在先读取连接的协议（`NetworkConnection.getProtocol()`），仅 `WEBDAV` 走直连 URL；SMB / FTP 返回 `null`，提取改走应用自带的 `http://127.0.0.1:<port>/<streamId>/<name>` 本地代理（代理内部用 smbj / FTP 读取并支持 `206 Content-Range`）。协议 getter 不可用时以端口兜底（445 / 139 / 21 / 990 视为非 HTTP）。
+- 不影响 WebDAV 直连快速路径与本地文件。
+
 ## 1.00.07 — 2026-12-23
 
 - MP4 / MOV 内嵌字幕（`tx3g` / mov_text）保留每条字幕样本携带的 `styl` 样式盒：`face-style-flags` 的粗体/斜体/下划线位与文字颜色会转换成 `<b>`、`<i>`、`<u>`、`<font color="#rrggbb">` 标签，按字符区间输出；同一字幕内相邻同样式区间合并，整条斜体的字幕输出为单个 `<i>...</i>` 包裹，再交由 1.00.06 的译文格式继承逻辑套回译文。

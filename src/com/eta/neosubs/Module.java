@@ -714,6 +714,34 @@ public final class Module extends XposedModule {
         Object conn = getField(ana, "a");
         String filePath = strOrEmpty(getField(ana, "b"));
         if (conn == null || filePath.length() == 0) return null;
+        // Only WebDAV connections can be mapped to a direct http(s) URL.
+        // SMB / FTP would otherwise turn into http://<host>:445/... or :21/...,
+        // which is not an HTTP server at all (native side then fails with
+        // "no Range" after a 30s timeout).  Return null so extraction goes
+        // through the app's local 127.0.0.1 streaming proxy instead.
+        String proto = "";
+        try {
+            proto = strOrEmpty(invokeNoArg(conn, "getProtocol"));
+        } catch (Throwable t) {
+            log("resolveDirect getProtocol failed: " + t);
+        }
+        boolean isWebdav = proto.equalsIgnoreCase("WEBDAV")
+                || proto.toUpperCase(java.util.Locale.ROOT).endsWith(".WEBDAV");
+        boolean protoUnknown = proto.length() == 0;
+        if (!isWebdav) {
+            if (!protoUnknown) {
+                log("resolveDirect skipped: protocol=" + proto + " -> use local proxy");
+                return null;
+            }
+            // Protocol getter unavailable: fall back to port heuristic.
+            int port = -1;
+            Object p = invokeNoArg(conn, "getPort");
+            if (p instanceof Number) port = ((Number) p).intValue();
+            if (port == 445 || port == 139 || port == 21 || port == 990) {
+                log("resolveDirect skipped: non-HTTP port " + port + " -> use local proxy");
+                return null;
+            }
+        }
         String url = null;
         try {
             Class<?> nd0 = Class.forName(Compat.name("neturl"), false, appCl);
