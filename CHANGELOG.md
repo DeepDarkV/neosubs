@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.00.10 — 2026-12-25
+
+- SMB 读取进一步并行化：`SmbRangeServer` 把每个 `multipart/byteranges` 批次里的 24 个范围交给 32 线程共享池并发读取（原来 12 个原生 worker 每连接只同时挂 1 个 SMB 读，总并发 12，在 NAS 机械盘随机读上受限于 ≈60 IOPS）。
+- 实测同一 SMB MKV（Rick and Morty S03E01，2.16 GB，638 条字幕，NAS 缓存热态）：10008/10009 为 22.7 s / 12.1 s（24 范围批次 4.5–5.9 s），1.00.10 为 **246 ms**（批次 15–78 ms，644/638 条缺失 0）。冷态受 NAS 机械盘随机 IOPS 影响会慢一些，但并发后不再受 12 路串行限制。
+
+## 1.00.09 — 2026-12-25
+
+- SMB 提取加速：新增 `SmbRangeServer` 回环 HTTP Range 服务，直接通过 NeoPlayer 自带的 smbj 会话池/File 句柄按请求范围做小读取，绕过 App 的 `NetworkStreamingProxy` 块缓存。
+  - 原问题：代理的 `BlockCache` 块大小为 2 MB（>2 GB 文件为 4 MB），MKV 每条字幕块都在不同位置，644 条字幕会触发 600+ 次 2 MB 级 SMB 读（约 1.3 GB），实测耗时 22.7 s（WebDAV 直连约 5 s）。
+  - 现在按需只读每条字幕的 4 KB 窗口，并实现 `multipart/byteranges` 一次响应原生提取器的一批 24 个范围请求；多连接并发（每连接独立 File 句柄）。
+  - 仅用于 SMB；WebDAV 仍走直连 URL，FTP/其他仍走 App 本地代理；relay 不可用时自动回退代理。
+  - Compat 新增 `smbpool=yma`、`smbsession=wma` 版本映射。
+
 ## 1.00.08 — 2026-12-25
 
 - 修复 SMB / FTP 连接下无法提取内嵌字幕：`Module.resolveDirect()` 此前把所有网络连接都交给 `nd0.O0()` 拼成 `http(s)://host:port/path/file`，但那只适用于 WebDAV；SMB 连接被拼成 `http://<smb主机>:445/...`（FTP 为 :21），原生提取器按 HTTP Range 去连 445 端口，约 30 秒超时后报 `-11 服务器不支持 HTTP Range（未返回总大小）`。

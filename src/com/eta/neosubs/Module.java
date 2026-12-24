@@ -507,12 +507,20 @@ public final class Module extends XposedModule {
 
                     String inPath = fpath;
                     String headers = null;
+                    boolean smbRelay = false;
                     if (fDirectUrl != null) {
                         inPath = fDirectUrl;
                         headers = fDirectHeaders;
                     } else {
-                        headers = getMpvString("http-header-fields");
-                        if (headers != null && headers.startsWith("[")) headers = null;
+                        String[] relay = Module.resolveSmbRelay(fpath);
+                        if (relay != null) {
+                            inPath = relay[0];
+                            headers = relay[1];
+                            smbRelay = true;
+                        } else {
+                            headers = getMpvString("http-header-fields");
+                            if (headers != null && headers.startsWith("[")) headers = null;
+                        }
                     }
                     if (inPath.startsWith("content://")) {
                         pfd = fctx.getContentResolver().openFileDescriptor(Uri.parse(inPath), "r");
@@ -522,7 +530,7 @@ public final class Module extends XposedModule {
                         }
                         inPath = "/proc/self/fd/" + pfd.getFd();
                     }
-                    log("extract target=" + inPath + " direct=" + (fDirectUrl != null));
+                    log("extract target=" + inPath + " direct=" + (fDirectUrl != null) + " smbRelay=" + smbRelay);
                     long t0 = System.currentTimeMillis();
                     int n = ((Number) helperExtract.invoke(null, inPath, headers,
                             Integer.valueOf(fffIndex), langHint, titleHint, codecHint, outPath)).intValue();
@@ -680,8 +688,17 @@ public final class Module extends XposedModule {
         return -1;
     }
 
-    /** Map the app's local proxy URL back to the real network URL + auth headers. */
-    static String[] resolveDirect(String proxyPath) throws Throwable {
+    static final class ProxyStream {
+        Object kna;
+        Object ana;
+        Object conn;
+        String filePath;
+        long total;
+        String proto;
+    }
+
+    /** Look up the app's NetworkStreamingProxy stream for a local 127.0.0.1 URL. */
+    static ProxyStream lookupProxyStream(String proxyPath) throws Throwable {
         if (proxyPath == null) return null;
         URI uri = new URI(proxyPath);
         String host = uri.getHost();
@@ -714,23 +731,38 @@ public final class Module extends XposedModule {
         Object conn = getField(ana, "a");
         String filePath = strOrEmpty(getField(ana, "b"));
         if (conn == null || filePath.length() == 0) return null;
-        // Only WebDAV connections can be mapped to a direct http(s) URL.
-        // SMB / FTP would otherwise turn into http://<host>:445/... or :21/...,
-        // which is not an HTTP server at all (native side then fails with
-        // "no Range" after a 30s timeout).  Return null so extraction goes
-        // through the app's local 127.0.0.1 streaming proxy instead.
-        String proto = "";
+        ProxyStream ps = new ProxyStream();
+        ps.kna = inst;
+        ps.ana = ana;
+        ps.conn = conn;
+        ps.filePath = filePath;
+        Object d = getField(ana, "d");
+        ps.total = d instanceof Number ? ((Number) d).longValue() : -1L;
         try {
-            proto = strOrEmpty(invokeNoArg(conn, "getProtocol"));
+            ps.proto = strOrEmpty(invokeNoArg(conn, "getProtocol"));
         } catch (Throwable t) {
-            log("resolveDirect getProtocol failed: " + t);
+            log("lookupProxyStream getProtocol failed: " + t);
+            ps.proto = "";
         }
+        return ps;
+    }
+
+    /** Map the app's local proxy URL back to the real network URL + auth headers. */
+    static String[] resolveDirect(String proxyPath) throws Throwable {
+        ProxyStream ps = lookupProxyStream(proxyPath);
+        if (ps == null) return null;
+        Object conn = ps.conn;
+        String filePath = ps.filePath;
+        // Only WebDAV connections can be mapped to a direct http(s) URL.
+        // SMB / FTP go through the loopback range relay (SMB) or the app's
+        // local proxy; they are not HTTP servers and cannot be fetched directly.
+        String proto = ps.proto == null ? "" : ps.proto;
         boolean isWebdav = proto.equalsIgnoreCase("WEBDAV")
                 || proto.toUpperCase(java.util.Locale.ROOT).endsWith(".WEBDAV");
         boolean protoUnknown = proto.length() == 0;
         if (!isWebdav) {
             if (!protoUnknown) {
-                log("resolveDirect skipped: protocol=" + proto + " -> use local proxy");
+                log("resolveDirect skipped: protocol=" + proto + " -> use local proxy/relay");
                 return null;
             }
             // Protocol getter unavailable: fall back to port heuristic.
@@ -738,7 +770,7 @@ public final class Module extends XposedModule {
             Object p = invokeNoArg(conn, "getPort");
             if (p instanceof Number) port = ((Number) p).intValue();
             if (port == 445 || port == 139 || port == 21 || port == 990) {
-                log("resolveDirect skipped: non-HTTP port " + port + " -> use local proxy");
+                log("resolveDirect skipped: non-HTTP port " + port + " -> use local proxy/relay");
                 return null;
             }
         }
@@ -769,6 +801,30 @@ public final class Module extends XposedModule {
         hd.append("User-Agent: ").append(ua).append("\r\n");
         log("direct source url=" + url + " auth=" + (hd.indexOf("Authorization") >= 0));
         return new String[]{url, hd.toString()};
+    }
+
+    /**
+     * SMB extraction relay: serves exact small Range reads straight from
+     * NeoPlayer's smbj file handle on a loopback HTTP server (avoids the
+     * proxy BlockCache pulling a 2-4 MB block per subtitle cue), and answers
+     * the native extractor's multipart range batches in one request.
+     * Returns {url, headers} or null (not SMB / relay unavailable).
+     */
+    static String[] resolveSmbRelay(String proxyPath) {
+        try {
+            ProxyStream ps = lookupProxyStream(proxyPath);
+            if (ps == null) return null;
+            String proto = ps.proto == null ? "" : ps.proto.toUpperCase(java.util.Locale.ROOT);
+            if (!(proto.equals("SMB") || proto.endsWith(".SMB"))) return null;
+            if (ps.total <= 0) {
+                log("smb relay: unknown file size, skip relay");
+                return null;
+            }
+            return SmbRangeServer.offer(appCl, ps.kna, ps.conn, ps.filePath, ps.total);
+        } catch (Throwable t) {
+            log("resolveSmbRelay exception: " + t);
+            return null;
+        }
     }
 
     private String getMpvString(String prop) {

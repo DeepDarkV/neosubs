@@ -125,6 +125,8 @@ public final class Compat {
             case "translator":  return "baf";    // 字幕翻译入口
             case "netcache":    return "kna";    // 网络连接缓存
             case "neturl":      return "nd0";    // 网络 URL 构造
+            case "smbpool":     return "yma";    // SMB 会话池（SmbSessionPool）
+            case "smbsession":  return "wma";    // SMB 会话 / share 缓存
             // 翻译引擎与协程
             case "transrepo":   return "hw4";    // 翻译仓库（引擎调用/缓存）
             case "cont":        return "ry2";    // kotlin Continuation 接口
