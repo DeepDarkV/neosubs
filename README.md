@@ -10,6 +10,7 @@
    播放器原生只支持对外挂字幕做整文件翻译。模块在点击「翻译当前字幕」时，用播放器自带的 `libffmpeg.so` 把内嵌文本字幕（Matroska SRT/ASS、MP4 mov_text 等）提取为临时 SRT：
    - **Matroska**：Cues 索引 + HTTP Range，仅读取文件头 64KB、Tracks、Cues 与每条字幕 4KB 字幕块；
    - **MP4/MOV（非分片）**：仅读取文件头、`moov` sample table 与 `mov_text (tx3g)` 字幕样本（多段 Range 合并去重、12 并发），几 MB 流量即可提取 20GB 影片的字幕；
+   - **SMB / FTP 连接**：不拼 `http://host:445/...` 直连（SMB/FTP 没有 HTTP Range），提取走播放器自带的本地回环代理（1.00.08）；SMB 进一步由 `SmbRangeServer` 通过播放器内部的 smbj 会话池按 4KB 小窗口读取字幕块，并支持原生提取器的 `multipart/byteranges` 批量请求与 32 线程并发（1.00.09 / 1.00.10），实测 2.16GB MKV、638 条内嵌字幕约 0.25 秒；
    - **禁止整文件读取**：网络 URL 绝不回退到顺序下载整部视频。遇到无法仅靠索引提取的情况（服务器不支持 Range、MKV 缺 Cues、fragmented MP4、无 moov、无文本字幕轨、不支持的容器等）时直接中止，并由 toast 与日志给出错误码和具体原因；
    - 本地文件仍使用 FFmpeg 本地解复用。
 
@@ -36,7 +37,7 @@
 
 ## 下载
 
-从 Releases 页面下载可直接刷入的安装包：`neosubs-v1.00.01.apk`（GitHub：https://github.com/DeepDarkV/neosubs/releases/latest ；内网 GitLab：项目 Releases 页）。校验用的 MD5 见对应 Release 说明。
+从 Releases 页面下载可直接刷入的安装包：`neosubs-v1.00.10.apk`（GitHub：https://github.com/DeepDarkV/neosubs/releases/latest ；内网 GitLab：项目 Releases 页）。校验用的 MD5 见对应 Release 说明。
 
 ## 安装
 
@@ -61,6 +62,7 @@
 | `src/com/eta/neosubs/Module.java` | libxposed 入口：hook 点击代理 `mv`、内嵌字幕提取与类型切换、渐进翻译 hook `baf.e`、历史入口修复 `m8f.b`、`Compat` 版本检测 |
 | `src/com/eta/neosubs/Progressive.java` | 渐进翻译核心：SRT 解析/写回、当前时间优先调度、LLM 批量翻译、单条回退、mpv `sub-reload`、终稿写回源目录 |
 | `src/com/eta/neosubs/Compat.java` | 版本号 → 混淆类名映射表（版本号匹配管理） |
+| `src/com/eta/neosubs/SmbRangeServer.java` | SMB 小读回环 HTTP Range 服务：smbj 会话池按 4KB 窗口读字幕块，支持 `multipart/byteranges` 与 32 线程并发（1.00.09+） |
 | `src/com/eta/neosubs/NativeExtract.java` | 运行时加载 `libneosubext.so` 提取内嵌字幕 |
 | `native/neosubext.c` | 原生提取实现（Matroska Cues + Range 快速路径，libavformat 回退） |
 | `ext-src/` | `etaTy2Box`：以默认包混淆类 `ty2` 为父类的运行期帮助类（打成 APK 内 `assets/box.dex`，由 `InMemoryDexClassLoader` 加载） |
